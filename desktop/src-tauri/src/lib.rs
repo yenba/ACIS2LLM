@@ -1,6 +1,8 @@
 mod keys;
 mod local_provider;
 mod process;
+#[cfg(test)]
+mod process_tests;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use std::process::{Command, Stdio};
