@@ -100,6 +100,69 @@ function sanitizeConversation(raw: unknown): Conversation | null {
   return { id: raw.id, title, updatedAt, messages };
 }
 
+const IMAGE_EXTENSION_RE = /\.(?:png|jpe?g|gif|webp)$/i;
+
+function isLocalImageReference(ref: string): boolean {
+  if (!ref || !IMAGE_EXTENSION_RE.test(ref)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref) || /^data:/i.test(ref)) return false;
+  return true;
+}
+
+export function normalizeImageReference(raw: string): string {
+  let ref = raw.trim();
+  ref = ref.replace(/^[`'"<]+/, "").replace(/[`'">]+$/, "").trim();
+  while (ref.startsWith("./")) ref = ref.slice(2);
+  return ref;
+}
+
+export function extractMarkdownImageReferences(content: string): string[] {
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  const markdownImage = /!\[[^\]]*\]\(\s*<?([^)\n]+?)>?\s*\)/g;
+  for (const match of content.matchAll(markdownImage)) {
+    const raw = match[1].trim().replace(/\s+(?:"[^"]*"|'[^']*')$/, "");
+    const ref = normalizeImageReference(raw);
+    if (!isLocalImageReference(ref) || seen.has(ref)) continue;
+    seen.add(ref);
+    refs.push(ref);
+  }
+  return refs;
+}
+
+export function extractImageReferences(content: string): string[] {
+  const matches: { ref: string; index: number }[] = [];
+  const add = (raw: string, index: number) => {
+    const ref = normalizeImageReference(raw);
+    if (isLocalImageReference(ref)) matches.push({ ref, index });
+  };
+
+  const markdownImage = /!\[[^\]]*\]\(\s*<?([^)\n]+?)>?\s*\)/g;
+  for (const match of content.matchAll(markdownImage)) {
+    const raw = match[1].trim().replace(/\s+(?:"[^"]*"|'[^']*')$/, "");
+    add(raw, match.index ?? 0);
+  }
+
+  const quotedPath = /[`'"]([^`'"\n]+?\.(?:png|jpe?g|gif|webp))[`'"]/gi;
+  for (const match of content.matchAll(quotedPath)) {
+    add(match[1], match.index ?? 0);
+  }
+
+  const barePath = /(?:^|[\s(\[<*_])([A-Za-z0-9_~./\\-]+\.(?:png|jpe?g|gif|webp))(?=$|[\s)\]>.,;:!?*_])/gi;
+  for (const match of content.matchAll(barePath)) {
+    add(match[1], match.index ?? 0);
+  }
+
+  matches.sort((a, b) => a.index - b.index);
+  const refs: string[] = [];
+  const seen = new Set<string>();
+  for (const { ref } of matches) {
+    if (seen.has(ref)) continue;
+    seen.add(ref);
+    refs.push(ref);
+  }
+  return refs;
+}
+
 export type TitleRevisions = Map<string, number>;
 
 export function titleRevision(revisions: TitleRevisions, id: string): number {

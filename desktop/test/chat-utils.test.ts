@@ -3,7 +3,10 @@ import {
   applyGeneratedTitle,
   bumpTitleRevision,
   deriveFallbackTitle,
+  extractImageReferences,
+  extractMarkdownImageReferences,
   loadStoredConversations,
+  normalizeImageReference,
   normalizeTitle,
   parseConversationTitle,
   titleRevision,
@@ -160,6 +163,37 @@ describe("loadStoredConversations", () => {
     expect(loadStoredConversations(storageWith("not json"))).toEqual([]);
     expect(load({ not: "array" })).toEqual([]);
     expect(loadStoredConversations(storageWith(null))).toEqual([]);
+  });
+});
+
+describe("workspace image reference extraction", () => {
+  test("normalizes quoted, dotted, and backticked paths", () => {
+    expect(normalizeImageReference(' "./charts/foo.png" ')).toBe("charts/foo.png");
+    expect(normalizeImageReference("`klex.png`")).toBe("klex.png");
+  });
+
+  test("extracts markdown image paths but skips URLs", () => {
+    expect(
+      extractMarkdownImageReferences(
+        '![Chart](charts/chart.png "Title") ![Remote](https://example.com/remote.png)',
+      ),
+    ).toEqual(["charts/chart.png"]);
+  });
+
+  test("extracts plain, quoted, and list image references once", () => {
+    expect(
+      extractImageReferences(
+        '- `klex_extremes.png` — three panels\n- klex_both_years.png — detail\n- klex_extremes.png\n- "my chart.png"\n- notes.txt\n- https://example.com/remote.png',
+      ),
+    ).toEqual(["klex_extremes.png", "klex_both_years.png", "my chart.png"]);
+  });
+
+  test("extracts markdown images and local links while ignoring URLs", () => {
+    expect(
+      extractImageReferences(
+        "See ![chart](charts/foo.png) and [link](./bar.jpg); ignore https://x.com/baz.png and notes.txt",
+      ),
+    ).toEqual(["charts/foo.png", "bar.jpg"]);
   });
 });
 

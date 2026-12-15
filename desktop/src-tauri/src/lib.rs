@@ -6,6 +6,7 @@ mod process_tests;
 mod title;
 #[cfg(test)]
 mod title_tests;
+mod workspace_images;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use std::process::{Command, Stdio};
@@ -473,7 +474,8 @@ pub fn run() {
             keys::delete_api_key,
             keys::get_api_key_status,
             local_provider::set_local_provider,
-            local_provider::get_local_provider
+            local_provider::get_local_provider,
+            workspace_images::load_workspace_image
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

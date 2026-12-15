@@ -11,6 +11,9 @@ import {
   normalizeTitle,
   deriveFallbackTitle,
   parseConversationTitle,
+  extractImageReferences,
+  extractMarkdownImageReferences,
+  normalizeImageReference,
   applyGeneratedTitle,
   bumpTitleRevision,
   titleRevision,
@@ -44,6 +47,103 @@ type Model = {
   provider?: string;
   contextWindow?: number;
 };
+
+function WorkspaceImage({
+  path,
+  alt,
+  caption = true,
+}: {
+  path: string;
+  alt?: string;
+  caption?: boolean;
+}) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSrc(null);
+    setFailed(false);
+    invoke<string>("load_workspace_image", { path })
+      .then((dataUrl) => {
+        if (!cancelled) setSrc(dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExpanded(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [expanded]);
+
+  if (failed || !src) return null;
+
+  const previewButton = (
+    <button
+      type="button"
+      onClick={() => setExpanded(true)}
+      className={`${caption ? "" : "my-3 "}not-prose block max-w-full cursor-zoom-in rounded-lg border border-border bg-white p-1 shadow-sm transition-opacity hover:opacity-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/50`}
+      title="Click to enlarge"
+    >
+      <img
+        src={src}
+        alt={alt ?? path}
+        className="block max-h-[420px] max-w-full rounded object-contain"
+      />
+    </button>
+  );
+
+  return (
+    <>
+      {caption ? (
+        <figure className="not-prose m-0 w-fit max-w-full">
+          {previewButton}
+          <figcaption className="mt-1 font-mono text-[11px] text-muted-foreground break-all">
+            {path}
+          </figcaption>
+        </figure>
+      ) : (
+        previewButton
+      )}
+      {expanded && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/85 p-6 backdrop-blur-sm"
+          onClick={() => setExpanded(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Image preview: ${alt ?? path}`}
+        >
+          <img
+            src={src}
+            alt={alt ?? path}
+            className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
+          />
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpanded(false);
+            }}
+            className="absolute right-4 top-4 rounded-md bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
+            aria-label="Close image preview"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
 
 function startWindowDrag(e: ReactMouseEvent<HTMLElement>) {
   if (e.button !== 0) return;
@@ -1545,7 +1645,12 @@ export default function App() {
               </div>
             </div>
           )}
-          {messages.map((msg, i) => (
+          {messages.map((msg, i) => {
+            const markdownImages = msg.role === "bot" ? extractMarkdownImageReferences(msg.content) : [];
+            const workspaceImages = msg.role === "bot"
+              ? extractImageReferences(msg.content).filter((path) => !markdownImages.includes(path))
+              : [];
+            return (
             <div
               key={i}
               className={`flex items-start gap-4 group/msg ${
@@ -1582,6 +1687,26 @@ export default function App() {
                       td: ({ node, ...props }) => (
                         <td className="py-3 px-4 text-sm text-foreground border-b border-border/40 align-middle" {...props} />
                       ),
+                      img: ({ src, alt }) => {
+                        if (typeof src !== "string" || !src) return null;
+                        const normalized = normalizeImageReference(src);
+                        if (/^https?:\/\//i.test(normalized) || normalized.startsWith("data:")) {
+                          return (
+                            <img
+                              src={normalized}
+                              alt={typeof alt === "string" ? alt : ""}
+                              className="my-3 max-w-full rounded-lg border border-border"
+                            />
+                          );
+                        }
+                        return (
+                          <WorkspaceImage
+                            path={normalized}
+                            alt={typeof alt === "string" ? alt : undefined}
+                            caption={false}
+                          />
+                        );
+                      },
                       code: ({ node, children, className, ...props }) => {
                         // Block code (inside <pre>)
                         if (className) {
@@ -1600,6 +1725,13 @@ export default function App() {
                   </ReactMarkdown>
                 ) : (
                   msg.content
+                )}
+                {msg.role === "bot" && workspaceImages.length > 0 && (
+                  <div className="not-prose mt-4 flex flex-col gap-3">
+                    {workspaceImages.map((path) => (
+                      <WorkspaceImage key={path} path={path} />
+                    ))}
+                  </div>
                 )}
                 {msg.role === "bot" && (
                   <div className="mt-3 pt-3 border-t border-border/50 text-xs text-muted-foreground">
@@ -1658,7 +1790,8 @@ export default function App() {
                 </div>
               )}
             </div>
-          ))}
+            );
+          })}
           {isProcessing && processingConversationIdRef.current === currentConversationId && (
             <div className="flex items-start gap-4 justify-start">
               <div className="w-8 h-8 rounded-md bg-primary/10 flex items-center justify-center shrink-0 mt-0.5">
