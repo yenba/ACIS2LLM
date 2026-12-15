@@ -47,6 +47,59 @@ export function parseConversationTitle(raw: string): { primary: string; secondar
   return { primary: title };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function sanitizeMessage(raw: unknown): Message | null {
+  if (!isRecord(raw)) return null;
+  if (raw.role !== "user" && raw.role !== "bot") return null;
+  if (typeof raw.content !== "string") return null;
+
+  const message: Message = { role: raw.role, content: raw.content };
+  if (isRecord(raw.stats)) {
+    const { ttft, tokens, totalTime } = raw.stats;
+    if (isFiniteNumber(ttft) && isFiniteNumber(tokens) && isFiniteNumber(totalTime)) {
+      message.stats = { ttft, tokens, totalTime };
+    }
+  }
+  if (Array.isArray(raw.steps)) {
+    const steps = raw.steps
+      .filter(isRecord)
+      .filter((step) => typeof step.text === "string" && isFiniteNumber(step.time))
+      .map((step) => ({ text: step.text as string, time: step.time as number }));
+    if (steps.length > 0) message.steps = steps;
+  }
+  return message;
+}
+
+function sanitizeConversation(raw: unknown): Conversation | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== "string" || raw.id.length === 0) return null;
+  if (!Array.isArray(raw.messages)) return null;
+
+  const messages = raw.messages
+    .map(sanitizeMessage)
+    .filter((message): message is Message => message !== null);
+  if (messages.length === 0) return null;
+
+  const updatedAt = isFiniteNumber(raw.updatedAt) ? raw.updatedAt : Date.now();
+  const firstContent = messages.find((m) => m.role === "user")?.content ?? messages[0].content;
+  const rawTitle = typeof raw.title === "string" && raw.title
+    ? raw.title
+    : firstContent || DEFAULT_CHAT_TITLE;
+  const wasLegacyFallback = /(\.{3,}|…)\s*$/.test(rawTitle.trim());
+  const title = wasLegacyFallback && firstContent
+    ? deriveFallbackTitle(firstContent)
+    : normalizeTitle(rawTitle);
+
+  return { id: raw.id, title, updatedAt, messages };
+}
+
 export function loadStoredConversations(
   storage: Pick<Storage, "getItem"> = localStorage,
 ): Conversation[] {
@@ -55,16 +108,16 @@ export function loadStoredConversations(
     if (!stored) return [];
     const parsed = JSON.parse(stored);
     if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((c) => c && typeof c === "object" && Array.isArray(c.messages))
-      .map((c) => {
-        const rawTitle = String(c.title || c.messages[0]?.content || DEFAULT_CHAT_TITLE);
-        const wasLegacyFallback = /(\.{3,}|…)\s*$/.test(rawTitle.trim());
-        const title = wasLegacyFallback && c.messages[0]?.content
-          ? deriveFallbackTitle(c.messages[0].content)
-          : normalizeTitle(rawTitle);
-        return { ...c, title };
-      });
+
+    const seenIds = new Set<string>();
+    const conversations: Conversation[] = [];
+    for (const raw of parsed) {
+      const conversation = sanitizeConversation(raw);
+      if (!conversation || seenIds.has(conversation.id)) continue;
+      seenIds.add(conversation.id);
+      conversations.push(conversation);
+    }
+    return conversations;
   } catch {
     return [];
   }

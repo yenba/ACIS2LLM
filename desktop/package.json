@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "bun test test",
     "preview": "vite preview",
     "tauri": "tauri",
     "release": "npm run sidecar:build && node scripts/release.js",

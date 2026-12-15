@@ -1,0 +1,159 @@
+import { describe, expect, test } from "bun:test";
+import {
+  deriveFallbackTitle,
+  loadStoredConversations,
+  normalizeTitle,
+  parseConversationTitle,
+} from "../src/chat-utils";
+
+function storageWith(value: string | null) {
+  return {
+    getItem(key: string) {
+      return key === "omp-conversations" ? value : null;
+    },
+  };
+}
+
+function load(raw: unknown) {
+  return loadStoredConversations(storageWith(JSON.stringify(raw)));
+}
+
+describe("title helpers", () => {
+  test("normalizes whitespace, wrapping quotes, and trailing ellipsis", () => {
+    expect(normalizeTitle("  \"denver, CO - snow...\" \n")).toBe("Denver, CO - snow");
+    expect(normalizeTitle("")).toBe("New Chat");
+  });
+
+  test("derives a fallback title from a long first message", () => {
+    const msg =
+      "What was the snowiest winter on record in Denver, Colorado over the last hundred years?";
+    const title = deriveFallbackTitle(msg);
+    expect(title.length).toBeLessThanOrEqual(56);
+    expect(title.endsWith(" ")).toBe(false);
+  });
+
+  test("parses structured titles with hyphen/en-dash/pipe separators", () => {
+    expect(parseConversationTitle("Denver, CO – Winter Snowfall")).toEqual({
+      primary: "Denver, CO",
+      secondary: "Winter Snowfall",
+    });
+    expect(parseConversationTitle("Simple title")).toEqual({ primary: "Simple title" });
+  });
+});
+
+describe("loadStoredConversations", () => {
+  test("keeps valid conversations and re-derives legacy truncated titles", () => {
+    const result = load([
+      {
+        id: "a",
+        title: "What was the weather in Denver...",
+        updatedAt: 10,
+        messages: [
+          { role: "user", content: "What was the weather in Denver last July?" },
+        ],
+      },
+      {
+        id: "b",
+        title: "\"Denver, CO - Snow\"\n",
+        updatedAt: 20,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "bot", content: "hello" },
+        ],
+      },
+    ]);
+    expect(result.map((c) => c.id)).toEqual(["a", "b"]);
+    expect(result[0].title).toBe("What was the weather in Denver last July?");
+    expect(result[1].title).toBe("Denver, CO - Snow");
+  });
+
+  test("drops malformed messages and preserves valid stats/steps", () => {
+    const result = load([
+      {
+        id: "c1",
+        title: "Denver, CO - Snow",
+        updatedAt: 5,
+        messages: [
+          { role: "user", content: { bad: true } },
+          { role: "user", content: "valid question" },
+          {
+            role: "bot",
+            content: "valid answer",
+            stats: { ttft: 120, tokens: 4, totalTime: 500 },
+            steps: [
+              { text: "Running Python script…", time: 2 },
+              { text: 42, time: 3 },
+            ],
+          },
+          {
+            role: "bot",
+            content: "bad metadata",
+            stats: { ttft: "bad", tokens: 1, totalTime: 2 },
+            steps: "bad",
+          },
+        ],
+      },
+    ]);
+    expect(result).toHaveLength(1);
+    expect(result[0].messages).toEqual([
+      { role: "user", content: "valid question" },
+      {
+        role: "bot",
+        content: "valid answer",
+        stats: { ttft: 120, tokens: 4, totalTime: 500 },
+        steps: [{ text: "Running Python script…", time: 2 }],
+      },
+      { role: "bot", content: "bad metadata" },
+    ]);
+  });
+
+  test("keeps valid conversations when another entry is corrupt", () => {
+    const result = load([
+      {
+        id: "good",
+        title: "Denver, CO - Snow",
+        updatedAt: 10,
+        messages: [{ role: "user", content: "ok" }],
+      },
+      {
+        id: "bad",
+        title: "Legacy...",
+        updatedAt: 20,
+        messages: [{ role: "user", content: { not: "a string" } }],
+      },
+    ]);
+    expect(result.map((c) => c.id)).toEqual(["good"]);
+  });
+
+  test("drops conversations without usable id/messages and removes duplicate ids", () => {
+    const result = load([
+      {
+        id: "dup",
+        title: "First",
+        updatedAt: 1,
+        messages: [{ role: "user", content: "one" }],
+      },
+      {
+        id: "dup",
+        title: "Second",
+        updatedAt: 2,
+        messages: [{ role: "user", content: "two" }],
+      },
+      {
+        title: "no id",
+        updatedAt: 3,
+        messages: [{ role: "user", content: "three" }],
+      },
+      { id: "no-messages", title: "x", updatedAt: 4, messages: "nope" },
+      { id: "empty", title: "x", updatedAt: 5, messages: [] },
+    ]);
+    expect(result.map((c) => c.id)).toEqual(["dup"]);
+    expect(result[0].title).toBe("First");
+  });
+
+  test("returns empty on invalid JSON or non-array storage", () => {
+    expect(loadStoredConversations(storageWith("not json"))).toEqual([]);
+    expect(load({ not: "array" })).toEqual([]);
+    expect(loadStoredConversations(storageWith(null))).toEqual([]);
+  });
+});
