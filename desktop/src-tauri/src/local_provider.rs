@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 use serde_json::{Value, json};
 use reqwest::Client;
 
@@ -37,7 +38,10 @@ pub async fn set_local_provider(url: String) -> Result<(), String> {
         let base_url = url.trim().trim_end_matches('/').to_string();
         
         // Fetch models from the OpenAI-compatible endpoint
-        let client = Client::new();
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
         let models_url = format!("{}/models", base_url);
         
         let response = client.get(&models_url)

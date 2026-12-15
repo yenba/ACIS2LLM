@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { initEnv } from "./env";
 import { serializeEvent } from "./events";
 import { buildSession } from "./session";
@@ -24,16 +27,32 @@ export async function runJson(prompt: string, model: string): Promise<void> {
 }
 
 export async function runText(prompt: string, model: string): Promise<void> {
-  const session = await buildSession(model, { withTools: false });
-  try {
-    await session.prompt(prompt);
-    const text = session.getLastAssistantText();
-    if (text) {
-      console.log(text.trim());
-      return;
-    }
-    throw new Error("model returned no text");
-  } finally {
-    session.dispose();
+  const env = initEnv();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(env.agentDir, "auth.json") });
+  const slash = model.indexOf("/");
+  if (slash < 1) {
+    throw new Error(`model not found: ${model} (expected provider/model-id)`);
   }
+  const provider = model.slice(0, slash);
+  const modelId = model.slice(slash + 1);
+  const resolved = modelRuntime.getModel(provider, modelId);
+  if (!resolved) {
+    throw new Error(`model not found: ${model}`);
+  }
+  const response = await modelRuntime.completeSimple(resolved, {
+    messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
+  }, { sessionId: randomUUID() });
+  if (response.stopReason === "error" && response.errorMessage) {
+    throw new Error(response.errorMessage);
+  }
+  const text = response.content
+    .filter((c) => c.type === "text")
+    .map((c) => (c as { text: string }).text)
+    .join("")
+    .trim();
+  if (text) {
+    console.log(text);
+    return;
+  }
+  throw new Error("model returned no text");
 }

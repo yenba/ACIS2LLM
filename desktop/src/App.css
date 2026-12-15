@@ -63,11 +63,12 @@
     --muted-foreground: #a1a1aa;
     --accent: #27272a;
     --accent-foreground: #fafafa;
-    --destructive: #7f1d1d;
+    --destructive: #dc2626;
     --destructive-foreground: #fafafa;
     --border: #27272a;
-    --input: #27272a;
+    --input: #3f3f46;
     --ring: #d4d4d8;
+    color-scheme: dark;
   }
 }
 
@@ -85,6 +86,12 @@
   }
   body {
     @apply bg-background text-foreground;
+  }
+
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--muted-foreground);
+    opacity: 0.9;
   }
   
   /* Table Styling overrides for prose */

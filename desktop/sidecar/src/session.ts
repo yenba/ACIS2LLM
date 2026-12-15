@@ -5,6 +5,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { createSandboxedBash, type BashConfig } from "./bash-tool";
+import { initEnv } from "./env";
 
 export interface SessionOptions {
   withTools: boolean;
@@ -14,7 +15,8 @@ export interface SessionOptions {
 }
 
 export async function buildSession(modelSelector: string, opts: SessionOptions) {
-  const modelRuntime = await ModelRuntime.create();
+  const agentDir = opts.agentDir ?? initEnv().agentDir;
+  const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json") });
 
   const slash = modelSelector.indexOf("/");
   if (slash < 1) {
@@ -31,8 +33,8 @@ export async function buildSession(modelSelector: string, opts: SessionOptions) 
     modelRuntime,
     model,
     cwd: opts.cwd,
-    agentDir: opts.agentDir,
-    sessionManager: opts.withTools ? SessionManager.create(opts.cwd ?? process.cwd(), opts.agentDir ? join(opts.agentDir, "sessions") : undefined) : SessionManager.inMemory(),
+    agentDir,
+    sessionManager: opts.withTools ? SessionManager.create(opts.cwd ?? process.cwd(), join(agentDir, "sessions")) : SessionManager.inMemory(),
     ...(opts.withTools
       ? opts.bash
         ? { tools: ["read", "bash"], customTools: [createSandboxedBash(opts.bash)] }

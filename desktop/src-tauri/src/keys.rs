@@ -1,15 +1,19 @@
 use keyring::Entry;
+use std::sync::Mutex;
 
 const SERVICE: &str = "com.yenba.acis-weather-bot";
 
+/// Cache the last successful Keychain read for this app process so a sidecar
+/// spawn does not re-prompt for every provider on every request. Invalidated
+/// whenever a key is saved or removed.
+static API_KEY_CACHE: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+
 /// Providers we surface in Settings, with the env var pi's AuthStorage reads.
-pub const PROVIDERS: [(&str, &str); 6] = [
+pub const PROVIDERS: [(&str, &str); 4] = [
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("openai", "OPENAI_API_KEY"),
-    ("google", "GEMINI_API_KEY"),
-    ("xai", "XAI_API_KEY"),
-    ("groq", "GROQ_API_KEY"),
     ("openrouter", "OPENROUTER_API_KEY"),
+    ("opencode-go", "OPENCODE_API_KEY"),
 ];
 
 fn env_var_for(provider: &str) -> Option<&'static str> {
@@ -40,16 +44,22 @@ pub fn set_api_key(provider: String, key: String) -> Result<(), String> {
     }
     entry(&provider)?
         .set_password(trimmed)
-        .map_err(|e| format!("keychain error: {}", e))
+        .map_err(|e| format!("keychain error: {}", e))?;
+    *API_KEY_CACHE.lock().unwrap() = None;
+    Ok(())
 }
 
 #[tauri::command]
 pub fn delete_api_key(provider: String) -> Result<(), String> {
-    match entry(&provider)?.delete_credential() {
+    let result = match entry(&provider)?.delete_credential() {
         Ok(()) => Ok(()),
         Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("keychain error: {}", e)),
+    };
+    if result.is_ok() {
+        *API_KEY_CACHE.lock().unwrap() = None;
     }
+    result
 }
 
 #[tauri::command]
@@ -68,13 +78,21 @@ pub fn get_api_key_status() -> Result<Vec<KeyStatus>, String> {
 /// (ENV_VAR, key) pairs for every configured provider — used when spawning the sidecar.
 /// Keys must never be logged.
 pub fn collect_api_keys() -> Vec<(String, String)> {
-    PROVIDERS
+    {
+        let cache = API_KEY_CACHE.lock().unwrap();
+        if let Some(keys) = cache.as_ref() {
+            return keys.clone();
+        }
+    }
+    let keys: Vec<(String, String)> = PROVIDERS
         .iter()
         .filter_map(|(provider, env_var)| {
             let key = entry(provider).ok()?.get_password().ok()?;
             Some((env_var.to_string(), key))
         })
-        .collect()
+        .collect();
+    *API_KEY_CACHE.lock().unwrap() = Some(keys.clone());
+    keys
 }
 
 #[cfg(test)]
@@ -84,7 +102,8 @@ mod tests {
     #[test]
     fn env_var_mapping() {
         assert_eq!(env_var_for("anthropic"), Some("ANTHROPIC_API_KEY"));
-        assert_eq!(env_var_for("google"), Some("GEMINI_API_KEY"));
+        assert_eq!(env_var_for("openrouter"), Some("OPENROUTER_API_KEY"));
+        assert_eq!(env_var_for("opencode-go"), Some("OPENCODE_API_KEY"));
         assert_eq!(env_var_for("bogus"), None);
     }
 

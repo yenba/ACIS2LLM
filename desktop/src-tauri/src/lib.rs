@@ -3,7 +3,7 @@ mod local_provider;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use std::process::{Command, Stdio, Child};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -90,6 +90,16 @@ fn sidecar_env(app: &AppHandle) -> Vec<(String, String)> {
         env.push(("ACIS_SKILL_DIR".into(), skill.to_string()));
     }
 
+    // Ignore provider keys inherited from the shell/launcher; the Keychain is
+    // the single source of truth for keys configured in this app.
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_API_KEY",
+    ] {
+        env.retain(|(k, _)| k != var);
+    }
     for (var, key) in crate::keys::collect_api_keys() {
         env.push((var, key));
     }
@@ -99,7 +109,7 @@ fn sidecar_env(app: &AppHandle) -> Vec<(String, String)> {
 fn classify_omp_error(stderr: &str) -> String {
     let s = stderr.to_lowercase();
     if s.contains("no api key") {
-        "Missing API key for this model's provider. Add it in Settings → AI, then try again."
+        "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
             .to_string()
     } else if s.contains("model not found") || s.contains("unknown model") || s.contains("not found")
     {
@@ -153,7 +163,7 @@ pub struct Message {
 }
 
 #[tauri::command]
-async fn ask_omp(app: AppHandle, state: State<'_, AppState>, message: String, model: String, system_prompt: String, history: Vec<Message>) -> Result<(), String> {
+async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String, message: String, model: String, system_prompt: String, history: Vec<Message>) -> Result<(), String> {
     let (prog, mut args) = resolve_sidecar();
 
     let mut full_prompt = String::new();
@@ -239,7 +249,10 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, message: String, mo
                     } else {
                         intent.to_string()
                     };
-                    let _ = app.emit("omp-status", status);
+                    let _ = app.emit("omp-status", serde_json::json!({
+                        "requestId": &request_id,
+                        "text": status,
+                    }));
                 }
                 // Final answer — extract the last assistant text from agent_end
                 "agent_end" => {
@@ -263,7 +276,10 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, message: String, mo
                                 got_output = true;
                                 // Emit line-by-line to match existing frontend expectations
                                 for line in text.lines() {
-                                    let _ = app.emit("omp-output", format!("{}\n", line));
+                                    let _ = app.emit("omp-output", serde_json::json!({
+                                        "requestId": &request_id,
+                                        "text": format!("{}\n", line),
+                                    }));
                                 }
                                 break;
                             }
@@ -293,7 +309,10 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, message: String, mo
                     );
                     if !got_output {
                         let friendly = classify_omp_error(&stderr_output);
-                        let _ = app.emit("omp-output", format!("⚠️ {}", friendly));
+                        let _ = app.emit("omp-output", serde_json::json!({
+                            "requestId": &request_id,
+                            "text": format!("⚠️ {}", friendly),
+                        }));
                     }
                 } else {
                     log::info!("ask_omp: completed successfully (exit 0)");
@@ -304,35 +323,110 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, message: String, mo
             }
         }
 
-        let _ = app.emit("omp-done", ());
+        let _ = app.emit("omp-done", serde_json::json!({ "requestId": &request_id }));
     });
 
     Ok(())
 }
 
+fn sanitize_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut title = line
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”'))
+        .to_string();
+    if let Some(rest) = title.strip_prefix("Title:").or_else(|| title.strip_prefix("title:")) {
+        title = rest.trim().to_string();
+    }
+    title = title.replace('–', " - ").replace('—', " - ");
+    title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    title = title
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”'))
+        .to_string();
+    while title.ends_with('.') || title.ends_with('…') {
+        title.pop();
+    }
+    if title.chars().count() > 80 {
+        let mut short: String = title.chars().take(80).collect();
+        if let Some(idx) = short.rfind(' ') {
+            if idx >= 32 {
+                short.truncate(idx);
+            }
+        }
+        title = short
+            .trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == '-')
+            .to_string();
+    }
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
 #[tauri::command]
 async fn generate_title(app: AppHandle, message: String, model: String) -> Result<String, String> {
     let (prog, mut args) = resolve_sidecar();
-    let prompt = format!("Generate a title for a weather query that starts with this message. The title MUST be strictly formatted as '[Location] - [Topic]' (ensure the location includes a comma before the state), for example 'Denver, CO - Winter Snowfall Probability' or 'Miami, FL - Historical Hurricane Records'. Keep it succinct. Do not include quotes or any other text, just the title itself. Message: {}", message);
+    let prompt = format!(
+        "Generate a concise title for a weather-data conversation that begins with the user message below. Return only the title, with no quotes, markdown, or trailing punctuation, in the exact format 'Location, ST - Topic'. Use the US city and state when the message mentions or implies one; otherwise use a short location label. Keep the topic to 2-6 words in Title Case. Examples: 'Denver, CO - Winter Snowfall Probability', 'Miami, FL - Historical Hurricane Records'. If the message is a greeting or unrelated to weather, use a short title in Title Case. Message: {}",
+        message
+    );
     args.extend(["-p".into(), prompt, "--model".into(), model]);
 
-    let output = Command::new(&prog)
+    let mut child = Command::new(&prog)
         .args(&args)
         .envs(sidecar_env(&app))
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             let msg = format!("Failed to execute omp: {}", e);
             log::error!("generate_title: {}", msg);
             msg
         })?;
+    let stdout_pipe = child.stdout.take().ok_or("Failed to capture stdout")?;
+    let stderr_pipe = child.stderr.take().ok_or("Failed to capture stderr")?;
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stdout_pipe);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let mut reader = BufReader::new(stderr_pipe);
+        let _ = reader.read_to_string(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err("title generation timed out".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to wait for title generator: {}", e));
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
 
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().trim_matches('"').to_string())
+    if status.success() {
+        sanitize_title(&stdout).ok_or_else(|| "model returned an empty title".to_string())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         log::error!(
             "generate_title failed (exit {:?}): {}",
-            output.status.code(),
+            status.code(),
             stderr.trim()
         );
         Err(stderr)
@@ -410,7 +504,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::classify_omp_error;
+    use super::{classify_omp_error, sanitize_title};
 
     #[test]
     fn classifies_missing_api_key() {
@@ -418,7 +512,7 @@ mod tests {
         let stderr = "error: No API key found for xiaomi.\n\nUse /login, set an API key...";
         assert_eq!(
             classify_omp_error(stderr),
-            "Missing API key for this model's provider. Add it in Settings → AI, then try again."
+            "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
         );
     }
 
@@ -460,7 +554,16 @@ mod tests {
         let stderr = "No API key found for provider; model not found either";
         assert_eq!(
             classify_omp_error(stderr),
-            "Missing API key for this model's provider. Add it in Settings → AI, then try again."
+            "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
         );
+    }
+
+    #[test]
+    fn sanitizes_generated_titles() {
+        assert_eq!(
+            sanitize_title("  \"Title: Denver, CO – Winter Snowfall.\"  \nExtra"),
+            Some("Denver, CO - Winter Snowfall".to_string())
+        );
+        assert_eq!(sanitize_title("   \n  "), None);
     }
 }

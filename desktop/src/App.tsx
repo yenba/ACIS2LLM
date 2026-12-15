@@ -1,7 +1,8 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, type MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Send, Settings, User, Star, CheckCircle, X, Check, Plus, Trash2, Square, ChevronDown, ChevronRight, CloudSun, Download, Copy, RefreshCw, FileText } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Send, Settings, User, Star, CheckCircle, X, Check, Plus, Trash2, Pencil, Square, ChevronDown, ChevronRight, CloudSun, Download, Copy, RefreshCw, FileText, Search } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { US_CITIES } from "./cities";
@@ -51,6 +52,94 @@ type Model = {
   contextWindow?: number;
 };
 
+const DEFAULT_CHAT_TITLE = "New Chat";
+
+function startWindowDrag(e: ReactMouseEvent<HTMLElement>) {
+  if (e.button !== 0) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("button, input, textarea, select, a")) return;
+  e.preventDefault();
+  getCurrentWindow().startDragging().catch((err) => console.error("startDragging failed", err));
+}
+
+type OmpEventPayload = { requestId?: string; text?: string };
+
+function parseOmpPayload(payload: unknown): { requestId?: string; text: string } {
+  if (typeof payload === "string") return { text: payload };
+  if (payload && typeof payload === "object") {
+    const p = payload as OmpEventPayload;
+    return { requestId: p.requestId, text: typeof p.text === "string" ? p.text : "" };
+  }
+  return { text: "" };
+}
+
+const LEGACY_SYSTEM_PROMPT = `You are a capable agent with access to ACIS weather tools.
+Important: Your bash tool automatically executes inside the workspace directory. Do not use cd to navigate there.
+
+Before delivering your final answer, briefly review your trajectory.
+If you encountered errors, misunderstood the API, or found an inefficient approach, use the \`bash\` or \`write\` tools to append a short tip to \`AGENTS.md\` in your workspace directory so you do not make the same mistake next time.
+After updating the file (or if no update is needed), present your final answer.`;
+
+const DEFAULT_SYSTEM_PROMPT = `You are ACIS Chat, a weather and climate assistant for historical US observations.
+
+Use the acis-weather skill for weather questions. Read its SKILL.md and use its Python tools instead of answering from memory. If requested data is unavailable (forecasts, non-US locations, hourly data), say so clearly.
+
+Your bash tool automatically runs inside the workspace directory. Do not use cd to navigate there.
+
+Answer with the station or location, date range, units, and what the data shows. Use tables for multi-row comparisons, and say when data is missing or incomplete.
+
+Before delivering your final answer, review your result and trajectory. If you hit an error, used a wrong API, or found a better approach, append a short tip to AGENTS.md in your workspace directory with the write or bash tool. Then present your final answer.`;
+
+function normalizeTitle(raw: string | undefined | null): string {
+  let t = String(raw ?? "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  t = t.replace(/^["'“”`]+|["'“”`]+$/g, "");
+  t = t.replace(/\s*(\.{3,}|…)\s*$/, "").trim();
+  if (!t) return DEFAULT_CHAT_TITLE;
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+function deriveFallbackTitle(message: string): string {
+  const clean = message.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return DEFAULT_CHAT_TITLE;
+  if (clean.length <= 56) return normalizeTitle(clean);
+  const cut = clean.slice(0, 56);
+  const lastSpace = cut.lastIndexOf(" ");
+  const base = (lastSpace > 24 ? cut.slice(0, lastSpace) : cut).replace(/[.,;:!?]+$/, "");
+  return normalizeTitle(base);
+}
+
+function parseConversationTitle(raw: string): { primary: string; secondary?: string } {
+  const title = normalizeTitle(raw);
+  const match = title.match(/^(.+?)\s+[-–—|]\s+(.+)$/);
+  if (match) {
+    const primary = match[1].trim();
+    const secondary = match[2].trim();
+    if (primary && secondary && primary.length <= 48) return { primary, secondary };
+  }
+  return { primary: title };
+}
+
+function loadStoredConversations(): Conversation[] {
+  try {
+    const stored = localStorage.getItem("omp-conversations");
+    if (!stored) return [];
+    const parsed = JSON.parse(stored);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((c) => c && typeof c === "object" && Array.isArray(c.messages))
+      .map((c) => {
+        const rawTitle = String(c.title || c.messages[0]?.content || DEFAULT_CHAT_TITLE);
+        const wasLegacyFallback = /(\.{3,}|…)\s*$/.test(rawTitle.trim());
+        const title = wasLegacyFallback && c.messages[0]?.content
+          ? deriveFallbackTitle(c.messages[0].content)
+          : normalizeTitle(rawTitle);
+        return { ...c, title };
+      });
+  } catch {
+    return [];
+  }
+}
+
 const STATE_MAP: Record<string, string> = {
   'alabama': 'AL', 'alaska': 'AK', 'arizona': 'AZ', 'arkansas': 'AR', 'california': 'CA',
   'colorado': 'CO', 'connecticut': 'CT', 'delaware': 'DE', 'florida': 'FL', 'georgia': 'GA',
@@ -66,26 +155,13 @@ const STATE_MAP: Record<string, string> = {
 };
 
 export default function App() {
-  const [conversations, setConversations] = useState<Conversation[]>(() => {
-    try {
-      const stored = localStorage.getItem("omp-conversations");
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [conversations, setConversations] = useState<Conversation[]>(loadStoredConversations);
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(() => {
-    try {
-      const stored = localStorage.getItem("omp-conversations");
-      if (stored) {
-        const convos = JSON.parse(stored);
-        if (convos.length > 0) return convos[0].id;
-      }
-    } catch {
-      // corrupted localStorage — start fresh
-    }
-    return null;
+    return loadStoredConversations()[0]?.id ?? null;
   });
+  const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [regeneratingTitles, setRegeneratingTitles] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(280);
   
   const isResizingRef = useRef(false);
@@ -110,10 +186,9 @@ export default function App() {
     };
   }, []);
   
-  const currentConversationIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    currentConversationIdRef.current = currentConversationId;
-  }, [currentConversationId]);
+  const processingConversationIdRef = useRef<string | null>(null);
+  const activeRequestIdRef = useRef<string | null>(null);
+  const modelsRequestSeqRef = useRef(0);
   
   useEffect(() => {
     localStorage.setItem("omp-conversations", JSON.stringify(conversations));
@@ -123,8 +198,10 @@ export default function App() {
   const messages = currentConversation?.messages || [];
   const [input, setInput] = useState("");
   const [models, setModels] = useState<Model[]>([]);
+  const [modelSearch, setModelSearch] = useState("");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [defaultModel, setDefaultModel] = useState<string>("");
+  const [titleModel, setTitleModel] = useState<string>(() => localStorage.getItem("omp-title-model") || "");
   const [favorites, setFavorites] = useState<string[]>([]);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -144,8 +221,8 @@ export default function App() {
   interface KeyStatus { provider: string; configured: boolean; }
   
   const PROVIDER_LABELS: Record<string, string> = {
-    anthropic: "Anthropic", openai: "OpenAI", google: "Google (Gemini)",
-    xai: "xAI", groq: "Groq", openrouter: "OpenRouter",
+    anthropic: "Anthropic", openai: "OpenAI", openrouter: "OpenRouter",
+    "opencode-go": "OpenCode Go", local: "Local",
   };
   
   const [keyStatus, setKeyStatus] = useState<KeyStatus[]>([]);
@@ -157,17 +234,29 @@ export default function App() {
   const [localStatusMsg, setLocalStatusMsg] = useState<{ type: 'error' | 'success', text: string } | null>(null);
   
   const fetchModels = async () => {
+    const requestId = ++modelsRequestSeqRef.current;
     try {
       const jsonStr: string = await invoke("get_models");
+      if (requestId !== modelsRequestSeqRef.current) return;
       const parsed = JSON.parse(jsonStr);
       const fetchedModels: Model[] = parsed.models || [];
       setModels(fetchedModels);
+      setModelsError(null);
       
-      const storedSelected = localStorage.getItem("omp-model");
-      if (fetchedModels.length > 0 && !storedSelected) {
-        setSelectedModel(fetchedModels[0].id);
+      const storedSelected = localStorage.getItem("omp-model") || "";
+      if (fetchedModels.length > 0) {
+        if (!storedSelected || !fetchedModels.some(m => m.id === storedSelected)) {
+          setSelectedModel(fetchedModels[0].id);
+          localStorage.setItem("omp-model", fetchedModels[0].id);
+        }
+      }
+      const storedTitleModel = localStorage.getItem("omp-title-model") || "";
+      if (storedTitleModel && !fetchedModels.some(m => m.id === storedTitleModel)) {
+        setTitleModel("");
+        localStorage.removeItem("omp-title-model");
       }
     } catch (e: any) {
+      if (requestId !== modelsRequestSeqRef.current) return;
       console.error("Failed to fetch models", e);
       setModelsError(String(e));
     }
@@ -177,14 +266,17 @@ export default function App() {
     try { 
       setKeyStatus(await invoke<KeyStatus[]>("get_api_key_status"));
       const url = await invoke<string | null>("get_local_provider");
-      if (url) {
-        setLocalUrl(url);
-      }
+      setLocalUrl(url ?? "");
     }
     catch (e) { console.error("get_api_key_status failed", e); }
   };
   
-  useEffect(() => { if (isSettingsOpen) refreshKeyStatus(); }, [isSettingsOpen]);
+  useEffect(() => {
+    if (isSettingsOpen) {
+      refreshKeyStatus();
+      fetchModels();
+    }
+  }, [isSettingsOpen]);
   
   const saveKey = async (provider: string) => {
     const key = (keyDrafts[provider] || "").trim();
@@ -194,13 +286,18 @@ export default function App() {
       await invoke("set_api_key", { provider, key });
       setKeyDrafts((d) => ({ ...d, [provider]: "" }));
       await refreshKeyStatus();
+      await fetchModels();
     } catch (e) { console.error("set_api_key failed", e); }
     finally { setKeyBusy(null); }
   };
   
   const removeKey = async (provider: string) => {
     setKeyBusy(provider);
-    try { await invoke("delete_api_key", { provider }); await refreshKeyStatus(); }
+    try {
+      await invoke("delete_api_key", { provider });
+      await refreshKeyStatus();
+      await fetchModels();
+    }
     catch (e) { console.error("delete_api_key failed", e); }
     finally { setKeyBusy(null); }
   };
@@ -210,7 +307,7 @@ export default function App() {
     setLocalStatusMsg(null);
     try {
       await invoke("set_local_provider", { url: localUrl });
-      setLocalStatusMsg({ type: 'success', text: localUrl ? 'Connected successfully!' : 'Provider removed.' });
+      setLocalStatusMsg({ type: 'success', text: localUrl.trim() ? 'Connected successfully!' : 'Provider removed.' });
       await fetchModels();
     } catch (e) {
       console.error("set_local_provider failed", e);
@@ -293,7 +390,13 @@ export default function App() {
   // Initialization
   useEffect(() => {
     // Load local storage preferences
-    const storedFavs = JSON.parse(localStorage.getItem("omp-favorites") || "[]");
+    let storedFavs: string[] = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem("omp-favorites") || "[]");
+      if (Array.isArray(parsed)) storedFavs = parsed;
+    } catch {
+      storedFavs = [];
+    }
     setFavorites(storedFavs);
     
     const storedDefault = localStorage.getItem("omp-default-model") || "";
@@ -302,40 +405,45 @@ export default function App() {
     const storedSelected = localStorage.getItem("omp-model") || storedDefault;
     setSelectedModel(storedSelected);
     
-    const storedSystemPrompt = localStorage.getItem("omp-system-prompt") ?? `You are a capable agent with access to ACIS weather tools.
-Important: Your bash tool automatically executes inside the workspace directory. Do not use cd to navigate there.
-
-Before delivering your final answer, briefly review your trajectory.
-If you encountered errors, misunderstood the API, or found an inefficient approach, use the \`bash\` or \`write\` tools to append a short tip to \`AGENTS.md\` in your workspace directory so you do not make the same mistake next time.
-After updating the file (or if no update is needed), present your final answer.`;
-    setSystemPrompt(storedSystemPrompt);
+    const storedSystemPrompt = localStorage.getItem("omp-system-prompt");
+    const initialSystemPrompt = !storedSystemPrompt || storedSystemPrompt === LEGACY_SYSTEM_PROMPT
+      ? DEFAULT_SYSTEM_PROMPT
+      : storedSystemPrompt;
+    if (storedSystemPrompt === LEGACY_SYSTEM_PROMPT) {
+      localStorage.setItem("omp-system-prompt", DEFAULT_SYSTEM_PROMPT);
+    }
+    setSystemPrompt(initialSystemPrompt);
 
     fetchModels();
 
-    const unlistenOutput = listen<string>("omp-output", (event) => {
+    const unlistenOutput = listen("omp-output", (event) => {
+      const { requestId, text } = parseOmpPayload(event.payload);
+      if (requestId && requestId !== activeRequestIdRef.current) return;
+      if (!text) return;
       if (ttftRef.current === null) {
         ttftRef.current = Date.now() - startTimeRef.current;
         setHasFirstToken(true);
       }
       tokensRef.current += 1;
-      
+      const targetId = processingConversationIdRef.current;
+      if (!targetId) return;
       setConversations((prev) => {
         return prev.map(conv => {
-          if (conv.id === currentConversationIdRef.current) {
+          if (conv.id === targetId) {
             const lastMsg = conv.messages[conv.messages.length - 1];
             if (lastMsg && lastMsg.role === "bot") {
               return {
                 ...conv,
                 messages: [
                   ...conv.messages.slice(0, -1),
-                  { ...lastMsg, content: lastMsg.content + event.payload }
+                  { ...lastMsg, content: lastMsg.content + text }
                 ],
                 updatedAt: Date.now()
               };
             } else {
               return {
                 ...conv,
-                messages: [...conv.messages, { role: "bot", content: event.payload }],
+                messages: [...conv.messages, { role: "bot", content: text }],
                 updatedAt: Date.now()
               };
             }
@@ -345,29 +453,37 @@ After updating the file (or if no update is needed), present your final answer.`
       });
     });
 
-    const unlistenStatus = listen<string>("omp-status", (event) => {
-      if (event.payload.trim()) {
+    const unlistenStatus = listen("omp-status", (event) => {
+      const { requestId, text } = parseOmpPayload(event.payload);
+      if (requestId && requestId !== activeRequestIdRef.current) return;
+      if (text.trim()) {
         const elapsed = Math.floor((Date.now() - startTimeRef.current) / 1000);
-        const entry = { text: event.payload.trim(), time: elapsed };
+        const entry = { text: text.trim(), time: elapsed };
         setStatusLog(prev => [...prev, entry]);
         statusLogRef.current = [...statusLogRef.current, entry];
       }
     });
 
-    const unlistenDone = listen("omp-done", () => {
+    const unlistenDone = listen("omp-done", (event) => {
+      const { requestId } = parseOmpPayload(event.payload);
+      if (requestId && requestId !== activeRequestIdRef.current) return;
+      activeRequestIdRef.current = null;
+      const targetId = processingConversationIdRef.current;
+      processingConversationIdRef.current = null;
       setIsProcessing(false);
       const totalTime = Date.now() - startTimeRef.current;
+      if (!targetId) return;
       setConversations((prev) => {
         return prev.map(conv => {
-          if (conv.id === currentConversationIdRef.current) {
+          if (conv.id === targetId) {
             const lastMsg = conv.messages[conv.messages.length - 1];
             if (lastMsg && lastMsg.role === "bot") {
               return {
                 ...conv,
                 messages: [
                   ...conv.messages.slice(0, -1),
-                  { 
-                    ...lastMsg, 
+                  {
+                    ...lastMsg,
                     stats: {
                       ttft: ttftRef.current || 0,
                       tokens: tokensRef.current,
@@ -420,8 +536,26 @@ After updating the file (or if no update is needed), present your final answer.`
     return Array.from(pSet).sort();
   }, [models]);
 
+  const modelsByProvider = useMemo(() => {
+    const groups = new Map<string, Model[]>();
+    models.forEach(m => {
+      const provider = m.provider || "unknown";
+      const list = groups.get(provider) ?? [];
+      list.push(m);
+      groups.set(provider, list);
+    });
+    return Array.from(groups.entries()).sort(([a], [b]) =>
+      (PROVIDER_LABELS[a] ?? a).localeCompare(PROVIDER_LABELS[b] ?? b)
+    );
+  }, [models]);
+
+  const effectiveTitleModel = titleModel && models.some(m => m.id === titleModel)
+    ? titleModel
+    : selectedModel;
+
   useEffect(() => {
-    if (providers.length > 0 && !activeProvider) {
+    if (providers.length === 0) return;
+    if (!activeProvider || (activeProvider !== 'Favorites' && !providers.includes(activeProvider))) {
       setActiveProvider(providers[0]);
     }
   }, [providers, activeProvider]);
@@ -432,6 +566,14 @@ After updating the file (or if no update is needed), present your final answer.`
     }
     return models.filter(m => (m.provider || "unknown") === activeProvider);
   }, [models, activeProvider, favorites]);
+
+  const filteredActiveModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    if (!q) return activeModels;
+    return activeModels.filter(m =>
+      (m.name || "").toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
+    );
+  }, [activeModels, modelSearch]);
 
   // Derived state for Quick Picker
   const quickPickerModels = useMemo(() => {
@@ -469,10 +611,31 @@ After updating the file (or if no update is needed), present your final answer.`
     setCurrentConversationId(null);
     setPromptSeed(Date.now().toString());
   }
+
+  function startRenaming(c: Conversation) {
+    setEditingTitleId(c.id);
+    setTitleDraft(c.title);
+  }
+
+  function cancelRenaming() {
+    setEditingTitleId(null);
+    setTitleDraft("");
+  }
+
+  function commitRenaming(id: string) {
+    const trimmed = titleDraft.trim();
+    if (trimmed) {
+      const nextTitle = normalizeTitle(trimmed);
+      setConversations(prev => prev.map(c => c.id === id ? { ...c, title: nextTitle } : c));
+    }
+    cancelRenaming();
+  }
   
   function deleteChat(id: string) {
     setConversations(prev => prev.filter(c => c.id !== id));
     if (currentConversationId === id) setCurrentConversationId(null);
+    if (editingTitleId === id) cancelRenaming();
+    if (processingConversationIdRef.current === id) handleStop();
   }
 
   const handleSystemPromptChange = (val: string) => {
@@ -488,20 +651,10 @@ After updating the file (or if no update is needed), present your final answer.`
 
   const regenerateResponse = () => {
     if (messages.length < 2 || isProcessing) return;
+    const lastMsg = messages[messages.length - 1];
     const lastUserMsg = messages[messages.length - 2];
-    if (lastUserMsg.role !== "user") return;
-    
-    setConversations(prev => prev.map(c => {
-      if (c.id === currentConversationId) {
-        return { ...c, messages: c.messages.slice(0, -1) };
-      }
-      return c;
-    }));
-    
-    setTimeout(() => {
-      // Small timeout to allow state to flush before triggering send
-      sendMessage(lastUserMsg.content, true);
-    }, 10);
+    if (lastMsg.role !== "bot" || lastUserMsg.role !== "user") return;
+    sendMessage(lastUserMsg.content, true);
   };
 
   const exportChat = () => {
@@ -518,7 +671,7 @@ After updating the file (or if no update is needed), present your final answer.`
     const dateStr = new Date().toISOString().split('T')[0];
     a.download = `acis-${safeTitle ? safeTitle + '-' : ''}${dateStr}.md`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const PROMPT_TEMPLATES = [
@@ -664,6 +817,10 @@ After updating the file (or if no update is needed), present your final answer.`
       else if (c.updatedAt >= weekAgoStart) groups.week.push(c);
       else groups.older.push(c);
     });
+    const newestFirst = (a: Conversation, b: Conversation) => b.updatedAt - a.updatedAt;
+    groups.today.sort(newestFirst);
+    groups.week.sort(newestFirst);
+    groups.older.sort(newestFirst);
     return groups;
   }, [conversations]);
 
@@ -690,34 +847,82 @@ After updating the file (or if no update is needed), present your final answer.`
   const renderConversationList = (list: Conversation[], title: string) => {
     if (list.length === 0) return null;
     return (
-      <div className="mb-4">
-        <h3 className="px-3 mb-1 text-xs font-semibold text-muted-foreground uppercase tracking-wider">{title}</h3>
-        <div className="space-y-1">
+      <div className="mb-5">
+        <h3 className="px-3 mb-1.5 text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">{title}</h3>
+        <div className="space-y-0.5">
           {list.map(c => {
-             const parts = c.title.split(' - ');
-             const isStructured = parts.length === 2;
-             return (
-             <div key={c.id} className={`group/item flex items-center justify-between p-2 rounded-lg cursor-pointer transition-colors ${c.id === currentConversationId ? 'bg-secondary' : 'hover:bg-muted/50'}`} onClick={() => setCurrentConversationId(c.id)}>
-               <div className="flex items-start gap-3 min-w-0 pr-2 pt-1">
-                 <div className="flex flex-col min-w-0 gap-0.5">
-                   {isStructured ? (
-                     <>
-                       <span className="text-sm font-semibold tracking-tight text-foreground truncate">{parts[0].trim()}</span>
-                       <span className="text-[13px] text-muted-foreground line-clamp-2 leading-snug">{parts[1].trim()}</span>
-                     </>
-                   ) : (
-                     <span className="text-sm font-medium line-clamp-2 leading-snug">{c.title}</span>
-                   )}
-                   <span className="text-[10px] text-muted-foreground/50 font-semibold tracking-wide uppercase mt-0.5">
-                     {formatDate(c.updatedAt)}
-                   </span>
-                 </div>
-               </div>
-               <button onClick={(e) => { e.stopPropagation(); deleteChat(c.id); }} className="opacity-0 group-hover/item:opacity-100 p-1 text-muted-foreground hover:text-destructive transition-all shrink-0">
-                 <Trash2 className="w-4 h-4" />
-               </button>
-             </div>
-          )})}
+            const { primary, secondary } = parseConversationTitle(c.title);
+            const isActive = c.id === currentConversationId;
+            const isEditing = editingTitleId === c.id;
+            return (
+              <div
+                key={c.id}
+                className={`group/item relative rounded-lg transition-colors ${isActive ? 'bg-secondary' : 'hover:bg-secondary/60'}`}
+                onClick={() => { if (!isEditing) setCurrentConversationId(c.id); }}
+              >
+                <div className="flex items-start min-w-0 px-3 py-2.5 pr-12">
+                  <div className="flex-1 min-w-0">
+                    {isEditing ? (
+                      <input
+                        autoFocus
+                        value={titleDraft}
+                        onChange={(e) => setTitleDraft(e.target.value)}
+                        onClick={(e) => e.stopPropagation()}
+                        onBlur={() => commitRenaming(c.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.currentTarget.blur();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelRenaming();
+                          }
+                        }}
+                        className="w-full bg-background border border-ring/60 rounded px-1.5 py-0.5 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/30"
+                        aria-label="Chat title"
+                      />
+                    ) : (
+                      <div className="flex flex-col min-w-0 gap-0.5" title={c.title}>
+                        <span className={`truncate text-sm leading-5 ${secondary ? 'font-semibold' : 'font-medium'} text-foreground`}>
+                          {primary}
+                        </span>
+                        {secondary && (
+                          <span className="truncate text-xs leading-4 text-muted-foreground">{secondary}</span>
+                        )}
+                      </div>
+                    )}
+                    {!isEditing && (
+                      <span className="block mt-1 text-[10px] font-medium tracking-wide uppercase text-muted-foreground/90">
+                        {formatDate(c.updatedAt)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {!isEditing && (
+                  <div className="absolute right-1.5 top-2 flex items-center gap-0.5 opacity-0 group-hover/item:opacity-100 focus-within:opacity-100 transition-opacity">
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); startRenaming(c); }}
+                      title="Rename chat"
+                      aria-label="Rename chat"
+                      className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-background/60 transition-colors"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); deleteChat(c.id); }}
+                      title="Delete chat"
+                      aria-label="Delete chat"
+                      className="p-1.5 rounded-md text-muted-foreground hover:text-red-400 hover:bg-background/60 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
     );
@@ -732,6 +937,8 @@ After updating the file (or if no update is needed), present your final answer.`
   function sendMessage(messageText: string, isRegenerate = false) {
     if ((!messageText.trim() && !isRegenerate) || isProcessing) return;
 
+    const requestId = crypto.randomUUID();
+    activeRequestIdRef.current = requestId;
     setIsProcessing(true);
     setHasFirstToken(false);
     setElapsedSeconds(0);
@@ -748,22 +955,30 @@ After updating the file (or if no update is needed), present your final answer.`
       activeId = crypto.randomUUID();
       const newConv: Conversation = {
         id: activeId,
-        title: messageText.slice(0, 30) + (messageText.length > 30 ? "..." : ""),
+        title: deriveFallbackTitle(messageText),
         updatedAt: Date.now(),
         messages: [{ role: "user", content: messageText }]
       };
       newConversations = [newConv, ...newConversations];
       setCurrentConversationId(activeId);
       
-      invoke<string>("generate_title", { message: messageText, model: resolveModelArg(selectedModel) })
-        .then(title => {
-          setConversations(prev => prev.map(c => c.id === activeId ? { ...c, title } : c));
-        })
-        .catch(console.error);
+      if (effectiveTitleModel) {
+        invoke<string>("generate_title", { message: messageText, model: resolveModelArg(effectiveTitleModel) })
+          .then(title => {
+            const clean = normalizeTitle(title);
+            setConversations(prev => prev.map(c => c.id === activeId ? { ...c, title: clean } : c));
+          })
+          .catch(console.error);
+      }
     } else {
       newConversations = newConversations.map(c => {
         if (c.id === activeId) {
-          const newMsgs = isRegenerate ? c.messages : [...c.messages, { role: "user" as const, content: messageText }];
+          const baseMessages = isRegenerate && c.messages[c.messages.length - 1]?.role === "bot"
+            ? c.messages.slice(0, -1)
+            : c.messages;
+          const newMsgs = isRegenerate
+            ? baseMessages
+            : [...baseMessages, { role: "user" as const, content: messageText }];
           return {
             ...c,
             messages: newMsgs,
@@ -774,14 +989,22 @@ After updating the file (or if no update is needed), present your final answer.`
       });
       // Bring to top
       const activeConv = newConversations.find(c => c.id === activeId);
-      newConversations = [activeConv!, ...newConversations.filter(c => c.id !== activeId)];
+      newConversations = activeConv
+        ? [activeConv, ...newConversations.filter(c => c.id !== activeId)]
+        : newConversations;
     }
+    processingConversationIdRef.current = activeId;
     setConversations(newConversations);
 
-    const activeHistory = newConversations.find(c => c.id === activeId)?.messages || [];
+    const activeConv = newConversations.find(c => c.id === activeId);
+    // The newest user message is passed separately as `message`.
+    const activeHistory = (activeConv?.messages || []).slice(0, -1);
 
-    invoke("ask_omp", { message: messageText, model: resolveModelArg(selectedModel), systemPrompt, history: activeHistory })
+    invoke("ask_omp", { requestId, message: messageText, model: resolveModelArg(selectedModel), systemPrompt, history: activeHistory })
       .catch(e => {
+        if (activeRequestIdRef.current !== requestId) return;
+        activeRequestIdRef.current = null;
+        processingConversationIdRef.current = null;
         console.error(e);
         setConversations(prev => prev.map(c => c.id === activeId ? { ...c, messages: [...c.messages, { role: "bot", content: `Error: ${e}` }] } : c));
         setIsProcessing(false);
@@ -798,6 +1021,8 @@ After updating the file (or if no update is needed), present your final answer.`
 
   async function handleStop() {
     setIsProcessing(false);
+    activeRequestIdRef.current = null;
+    processingConversationIdRef.current = null;
     try {
       await invoke("stop_omp");
     } catch (e) {
@@ -862,8 +1087,8 @@ After updating the file (or if no update is needed), present your final answer.`
               <select
                 value={selectedModel}
                 onChange={(e) => handleSelectModel(e.target.value)}
-                className="appearance-none bg-secondary/60 hover:bg-secondary text-xs font-medium px-3 py-1.5 pr-8 rounded-md border border-border/60 outline-none focus:ring-2 focus:ring-primary/20 transition-all max-w-[200px] truncate cursor-pointer shadow-sm text-foreground"
-                title="Select a favorite model"
+                className="appearance-none bg-secondary/60 hover:bg-secondary text-sm font-medium px-3 py-1.5 pr-9 rounded-md border border-border outline-none focus:ring-2 focus:ring-ring/30 transition-all max-w-[min(460px,45vw)] truncate cursor-pointer shadow-sm text-foreground"
+                title="Select a model"
               >
                 {quickPickerModels.map(m => (
                   <option key={m.id} value={m.id}>
@@ -882,8 +1107,8 @@ After updating the file (or if no update is needed), present your final answer.`
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4 animate-in fade-in">
           <div className="bg-card border border-border rounded-lg shadow-2xl w-full max-w-5xl h-[80vh] flex flex-col overflow-hidden animate-in zoom-in-95">
             {/* Modal Header */}
-            <div className="flex items-center justify-between px-6 py-4 border-b border-border">
-              <h2 className="text-xl font-semibold">Settings</h2>
+            <div className="flex items-center justify-between px-6 py-4 border-b border-border" onMouseDown={startWindowDrag}>
+              <h2 className="text-xl font-semibold pointer-events-none">Settings</h2>
               <button onClick={() => setIsSettingsOpen(false)} className="p-2 rounded-md hover:bg-secondary transition-colors">
                 <X className="w-5 h-5" />
               </button>
@@ -937,10 +1162,21 @@ After updating the file (or if no update is needed), present your final answer.`
                         <h4 className="font-medium text-sm">Use Relative Dates</h4>
                         <p className="text-xs text-muted-foreground mt-1">Display dates as "2 hours ago" instead of absolute timestamps.</p>
                       </div>
-                      <label className="relative inline-flex items-center cursor-pointer">
-                        <input type="checkbox" className="sr-only peer" checked={useRelativeDates} onChange={handleToggleRelativeDates} />
-                        <div className="w-11 h-6 bg-secondary peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
-                      </label>
+                      <div className="flex items-center gap-3">
+                        <span className={`text-xs font-medium tabular-nums ${useRelativeDates ? 'text-emerald-400' : 'text-muted-foreground'}`}>
+                          {useRelativeDates ? 'On' : 'Off'}
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={useRelativeDates}
+                          aria-label="Use relative dates"
+                          onClick={handleToggleRelativeDates}
+                          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card ${useRelativeDates ? 'bg-emerald-500 border-emerald-400' : 'bg-secondary border-input'}`}
+                        >
+                          <span className={`inline-block h-4 w-4 rounded-full shadow-sm transition-transform ${useRelativeDates ? 'translate-x-[22px] bg-white' : 'translate-x-[3px] bg-muted-foreground'}`} />
+                        </button>
+                      </div>
                     </div>
 
                     <h3 className="text-lg font-medium mb-4 mt-6">Favorite Cities</h3>
@@ -980,7 +1216,7 @@ After updating the file (or if no update is needed), present your final answer.`
                             }
                           }}
                           placeholder="Start typing a city name..."
-                          className="w-full px-3 py-2 bg-secondary/50 border border-border rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
+                          className="w-full px-3 py-2 bg-secondary/50 border border-input rounded-md text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
                         />
                         {showCitySuggestions && citySuggestions.length > 0 && (
                           <div className="absolute z-50 top-full left-0 right-0 mt-1 bg-popover border border-border rounded-md shadow-lg overflow-hidden">
@@ -1045,22 +1281,22 @@ After updating the file (or if no update is needed), present your final answer.`
                     <div className="p-6 pb-4 border-b border-border">
                       <div className="mb-6">
                         <h3 className="text-lg font-medium mb-2">API Keys</h3>
-                        <p className="text-xs text-muted-foreground mb-3">
+                        <p className="text-xs text-muted-foreground mb-4">
                           Stored securely in the macOS Keychain. Required for the embedded assistant.
                         </p>
-                        <div className="space-y-2">
+                        <div className="space-y-2.5">
                           {keyStatus.map(({ provider, configured }) => (
                             <div key={provider} className="flex items-center gap-2">
-                              <span className="w-32 text-sm">{PROVIDER_LABELS[provider] ?? provider}</span>
+                              <span className="w-32 text-sm text-foreground">{PROVIDER_LABELS[provider] ?? provider}</span>
                               {configured ? (
                                 <>
-                                  <span className="text-xs text-green-600 flex items-center gap-1">
-                                    <CheckCircle className="w-3 h-3" /> Configured
+                                  <span className="text-xs font-medium text-emerald-400 flex items-center gap-1">
+                                    <CheckCircle className="w-3.5 h-3.5" /> Configured
                                   </span>
                                   <button
                                     onClick={() => removeKey(provider)}
                                     disabled={keyBusy === provider}
-                                    className="text-xs text-destructive hover:underline ml-2"
+                                    className="text-xs font-medium text-red-400 hover:text-red-300 hover:underline ml-2 disabled:opacity-50"
                                   >
                                     Remove
                                   </button>
@@ -1072,12 +1308,12 @@ After updating the file (or if no update is needed), present your final answer.`
                                     value={keyDrafts[provider] ?? ""}
                                     onChange={(e) => setKeyDrafts((d) => ({ ...d, [provider]: e.target.value }))}
                                     placeholder="Paste API key"
-                                    className="flex-1 px-2 py-1 text-sm rounded-md border border-input bg-background"
+                                    className="flex-1 px-2 py-1.5 text-sm rounded-md border border-input bg-secondary/50 text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
                                   />
                                   <button
                                     onClick={() => saveKey(provider)}
                                     disabled={keyBusy === provider || !(keyDrafts[provider] || "").trim()}
-                                    className="px-2 py-1 text-xs rounded-md bg-primary text-primary-foreground disabled:opacity-50"
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-primary text-primary-foreground disabled:opacity-50"
                                   >
                                     Save
                                   </button>
@@ -1091,7 +1327,7 @@ After updating the file (or if no update is needed), present your final answer.`
                       <div className="mb-6">
                         <h3 className="text-lg font-medium mb-2">Local Provider</h3>
                         <p className="text-xs text-muted-foreground mb-3">
-                          Connect to an OpenAI-compatible local API (e.g. llama.cpp, LM Studio, Ollama). Point this to the base URL that exposes <code className="bg-muted px-1 rounded">/models</code> (typically <code className="bg-muted px-1 rounded">http://localhost:11434/v1</code> or <code className="bg-muted px-1 rounded">http://localhost:8080/v1</code>).
+                          Connect to an OpenAI-compatible local API (e.g. llama.cpp, LM Studio, Ollama). Point this to the base URL that exposes <code className="bg-muted px-1 rounded text-foreground">/models</code> (typically <code className="bg-muted px-1 rounded text-foreground">http://localhost:11434/v1</code> or <code className="bg-muted px-1 rounded text-foreground">http://localhost:8080/v1</code>).
                         </p>
                         <div className="flex flex-col gap-2">
                           <div className="flex items-center gap-2">
@@ -1100,18 +1336,18 @@ After updating the file (or if no update is needed), present your final answer.`
                               value={localUrl}
                               onChange={(e) => setLocalUrl(e.target.value)}
                               placeholder="http://localhost:11434/v1"
-                              className="flex-1 px-2 py-1 text-sm rounded-md border border-input bg-background"
+                              className="flex-1 px-3 py-2 text-sm rounded-md border border-input bg-secondary/50 text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
                             />
                             <button
                               onClick={saveLocalProvider}
                               disabled={localBusy}
-                              className="px-3 py-1 text-xs rounded-md bg-primary text-primary-foreground disabled:opacity-50"
+                              className="px-3 py-2 text-xs font-medium rounded-md bg-primary text-primary-foreground disabled:opacity-50"
                             >
-                              {localUrl ? "Connect" : "Remove"}
+                              {localBusy ? "Saving…" : localUrl.trim() ? "Save" : "Remove"}
                             </button>
                           </div>
                           {localStatusMsg && (
-                            <p className={`text-xs ${localStatusMsg.type === 'error' ? 'text-destructive' : 'text-green-600'}`}>
+                            <p className={`text-xs font-medium ${localStatusMsg.type === 'error' ? 'text-red-400' : 'text-emerald-400'}`}>
                               {localStatusMsg.text}
                             </p>
                           )}
@@ -1124,6 +1360,35 @@ After updating the file (or if no update is needed), present your final answer.`
                 {activeSettingsTab === 'models' && (
                   <div className="flex flex-col h-full">
                     <div className="p-6 pb-4 border-b border-border">
+                      <div className="mb-6">
+                        <label htmlFor="title-model-select" className="block text-sm font-medium mb-1">Chat Title Model</label>
+                        <p className="text-xs text-muted-foreground mb-2">Model used to generate conversation titles. Defaults to the currently selected chat model.</p>
+                        <div className="relative w-full max-w-md">
+                          <select
+                            id="title-model-select"
+                            value={titleModel}
+                            onChange={(e) => {
+                              const value = e.target.value;
+                              setTitleModel(value);
+                              if (value) localStorage.setItem("omp-title-model", value);
+                              else localStorage.removeItem("omp-title-model");
+                            }}
+                            className="w-full appearance-none bg-secondary/50 hover:bg-secondary text-sm text-foreground px-3 py-2 pr-9 rounded-md border border-input outline-none focus:ring-2 focus:ring-ring/30 cursor-pointer"
+                          >
+                            <option value="">
+                              Use current chat model{selectedModel ? ` (${models.find(m => m.id === selectedModel)?.name || selectedModel})` : ""}
+                            </option>
+                            {modelsByProvider.map(([provider, list]) => (
+                              <optgroup key={provider} label={PROVIDER_LABELS[provider] ?? provider}>
+                                {list.map(m => (
+                                  <option key={m.id} value={m.id}>{m.name || m.id}</option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                          <ChevronDown className="w-4 h-4 text-muted-foreground absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        </div>
+                      </div>
                       <h3 className="text-lg font-medium mb-4">Provider Selection</h3>
                       <div className="flex flex-wrap gap-2">
                         <button
@@ -1136,27 +1401,55 @@ After updating the file (or if no update is needed), present your final answer.`
                           <button
                             key={p}
                             onClick={() => setActiveProvider(p)}
-                            className={`px-4 py-1.5 rounded-full text-sm transition-colors ${activeProvider === p ? 'bg-secondary text-foreground font-medium shadow-sm ring-1 ring-border/50' : 'hover:bg-secondary/50 text-muted-foreground hover:text-foreground'}`}
+                            className={`px-4 py-1.5 rounded-full text-sm transition-colors ${activeProvider === p ? 'bg-secondary text-foreground font-medium shadow-sm ring-1 ring-border' : 'hover:bg-secondary/50 text-muted-foreground hover:text-foreground'}`}
                           >
-                            {p}
+                            {PROVIDER_LABELS[p] ?? p}
                           </button>
                         ))}
                       </div>
                     </div>
                     
                     <div className="p-6 flex-1 overflow-y-auto border-b border-border">
-                      <h3 className="text-lg font-medium mb-4">Models ({activeProvider})</h3>
+                      <div className="flex items-center justify-between gap-4 mb-4">
+                        <h3 className="text-lg font-medium">Models ({PROVIDER_LABELS[activeProvider] ?? activeProvider})</h3>
+                        <div className="relative w-64">
+                          <Search className="w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={modelSearch}
+                            onChange={(e) => setModelSearch(e.target.value)}
+                            placeholder="Search models..."
+                            aria-label="Search models"
+                            className="w-full pl-9 pr-8 py-1.5 bg-secondary/50 border border-input rounded-md text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
+                          />
+                          {modelSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setModelSearch("")}
+                              aria-label="Clear search"
+                              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-muted-foreground hover:text-foreground"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
                       {modelsError && (
-                        <div className="p-4 bg-destructive/10 text-destructive rounded-md mb-4">
+                        <div className="p-4 bg-destructive/10 border border-destructive/30 text-red-400 rounded-md mb-4">
                           Error loading models: {modelsError}
                         </div>
                       )}
                       {models.length === 0 && !modelsError && (
                         <div className="text-muted-foreground text-sm">Loading models...</div>
                       )}
+                      {models.length > 0 && filteredActiveModels.length === 0 && (
+                        <div className="p-4 border border-border rounded-lg text-sm text-muted-foreground">
+                          No models match "{modelSearch.trim()}".
+                        </div>
+                      )}
                       
                       <div className="space-y-2">
-                      {activeModels.map(m => {
+                      {filteredActiveModels.map(m => {
                         const isFav = favorites.includes(m.id);
                         const isDef = defaultModel === m.id;
                         const isSel = selectedModel === m.id;
@@ -1179,7 +1472,7 @@ After updating the file (or if no update is needed), present your final answer.`
                               <button
                                 onClick={() => handleSetDefault(m.id)}
                                 title="Set as default model on startup"
-                                className={`p-2 rounded-md transition-colors flex items-center gap-1 ${isDef ? 'text-green-500 bg-green-500/10' : 'text-muted-foreground hover:bg-secondary'}`}
+                                className={`p-2 rounded-md transition-colors flex items-center gap-1 ${isDef ? 'text-emerald-400 bg-emerald-500/10' : 'text-muted-foreground hover:bg-secondary'}`}
                               >
                                 <CheckCircle className={`w-4 h-4 ${isDef ? 'fill-current' : ''}`} />
                                 {isDef && <span className="text-xs font-medium pr-1">Default</span>}
@@ -1207,7 +1500,7 @@ After updating the file (or if no update is needed), present your final answer.`
                       value={systemPrompt}
                       onChange={(e) => handleSystemPromptChange(e.target.value)}
                       placeholder="Provide custom instructions to guide the model's behavior..."
-                      className="w-full flex-1 p-3 bg-secondary/50 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 resize-none min-h-[300px]"
+                      className="w-full flex-1 p-3 bg-secondary/50 border border-input rounded-lg text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring/30 resize-none min-h-[300px]"
                     />
                     <p className="text-xs text-muted-foreground mt-2">
                       These instructions will be prepended to all future conversations.
@@ -1221,18 +1514,24 @@ After updating the file (or if no update is needed), present your final answer.`
                     <div className="p-4 border border-border rounded-lg bg-card space-y-4">
                       <div>
                         <h4 className="font-medium text-sm">Regenerate Chat Titles</h4>
-                        <p className="text-xs text-muted-foreground mt-1 mb-3">Re-run title generation for all existing conversations using the currently selected model.</p>
+                        <p className="text-xs text-muted-foreground mt-1 mb-3">Re-run title generation for all existing conversations using the selected chat title model.</p>
                         <button onClick={async () => {
-                          for (const c of conversations) {
-                            if (c.messages.length > 0) {
-                               try {
-                                 const title = await invoke<string>("generate_title", { message: c.messages[0].content, model: resolveModelArg(selectedModel) });
-                                 setConversations(prev => prev.map(pc => pc.id === c.id ? { ...pc, title } : pc));
-                               } catch(e) { console.error(e); }
+                          setRegeneratingTitles(true);
+                          try {
+                            for (const c of [...conversations]) {
+                              if (c.messages.length > 0) {
+                                 try {
+                                   const title = await invoke<string>("generate_title", { message: c.messages[0].content, model: resolveModelArg(effectiveTitleModel) });
+                                   const clean = normalizeTitle(title);
+                                   setConversations(prev => prev.map(pc => pc.id === c.id ? { ...pc, title: clean } : pc));
+                                 } catch(e) { console.error(e); }
+                              }
                             }
+                          } finally {
+                            setRegeneratingTitles(false);
                           }
-                        }} className="text-sm font-medium transition-colors px-4 py-2 bg-secondary rounded-md hover:bg-secondary/80 flex items-center gap-2 w-fit">
-                          ↻ Regenerate All Titles
+                        }} disabled={regeneratingTitles} className="text-sm font-medium transition-colors px-4 py-2 bg-secondary rounded-md hover:bg-secondary/80 flex items-center gap-2 w-fit disabled:opacity-50 disabled:cursor-not-allowed">
+                          ↻ {regeneratingTitles ? "Regenerating…" : "Regenerate All Titles"}
                         </button>
                       </div>
                       <div className="pt-4 border-t border-border">
@@ -1267,8 +1566,8 @@ After updating the file (or if no update is needed), present your final answer.`
                 <p className="text-lg text-muted-foreground">
                   Ask me about historical weather anywhere in the US.
                 </p>
-                <div className="text-sm text-muted-foreground/70 bg-secondary px-4 py-2 rounded-md">
-                  Currently using: {models.find(m => m.id === selectedModel)?.name || selectedModel || "Loading..."}
+                <div className="text-sm text-muted-foreground bg-secondary/80 px-4 py-2 rounded-md">
+                  Currently using: <span className="text-foreground font-medium">{models.find(m => m.id === selectedModel)?.name || selectedModel || "Loading..."}</span>
                 </div>
               </div>
               
@@ -1369,7 +1668,7 @@ After updating the file (or if no update is needed), present your final answer.`
                       </div>
                       <div className="flex items-center gap-1 opacity-0 group-hover/msg:opacity-100 transition-opacity">
                         <button onClick={() => copyMessage(msg.content, i)} className="p-1.5 hover:bg-background rounded-md transition-colors" title="Copy Message">
-                          {copiedIndex === i ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedIndex === i ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         </button>
                         {i === messages.length - 1 && !isProcessing && (
                           <button onClick={regenerateResponse} className="p-1.5 hover:bg-background rounded-md transition-colors" title="Regenerate Response">
@@ -1381,8 +1680,8 @@ After updating the file (or if no update is needed), present your final answer.`
                     {msg.steps && expandedSteps.has(i) && (
                       <div className="mt-2 font-mono text-[11px] leading-relaxed bg-background/50 rounded-md px-3 py-2 border border-border/30">
                         {msg.steps.map((step, si) => (
-                          <div key={si} className="flex items-start gap-2 text-muted-foreground/70">
-                            <span className="shrink-0 w-3 text-center text-muted-foreground/40">✓</span>
+                          <div key={si} className="flex items-start gap-2 text-muted-foreground">
+                            <span className="shrink-0 w-3 text-center text-muted-foreground/80">✓</span>
                             <span className="flex-1">{step.text}</span>
                             <span className="tabular-nums shrink-0 ml-2">{step.time}s</span>
                           </div>
@@ -1399,7 +1698,7 @@ After updating the file (or if no update is needed), present your final answer.`
               )}
             </div>
           ))}
-          {isProcessing && (
+          {isProcessing && processingConversationIdRef.current === currentConversationId && (
             <div className="flex items-start gap-4 justify-start">
               <div className="w-8 h-8 rounded-md bg-primary/10 flex items-center justify-center shrink-0 mt-0.5">
                 <CloudSun className={`w-5 h-5 text-primary ${!hasFirstToken ? 'animate-pulse' : ''}`} />
@@ -1411,14 +1710,14 @@ After updating the file (or if no update is needed), present your final answer.`
                       {statusLog.map((entry, i) => {
                         const isLatest = i === statusLog.length - 1;
                         return (
-                          <div key={i} className={`flex items-start gap-2 ${isLatest ? 'text-foreground' : 'text-muted-foreground/50'}`}>
+                          <div key={i} className={`flex items-start gap-2 ${isLatest ? 'text-foreground' : 'text-muted-foreground'}`}>
                             {isLatest ? (
                               <span className="shrink-0 w-3 text-center text-primary animate-spin">⟳</span>
                             ) : (
-                              <span className="shrink-0 w-3 text-center text-muted-foreground/40">✓</span>
+                              <span className="shrink-0 w-3 text-center text-muted-foreground/80">✓</span>
                             )}
                             <span className="flex-1">{entry.text}</span>
-                            <span className="tabular-nums shrink-0 text-muted-foreground/40 ml-2">{entry.time}s</span>
+                            <span className="tabular-nums shrink-0 text-muted-foreground/80 ml-2">{entry.time}s</span>
                           </div>
                         );
                       })}
@@ -1426,7 +1725,7 @@ After updating the file (or if no update is needed), present your final answer.`
                   ) : (
                     <span className="text-muted-foreground">Initializing…</span>
                   )}
-                  <div className="flex items-center justify-between mt-1.5 pt-1.5 border-t border-border/40 text-muted-foreground/50">
+                  <div className="flex items-center justify-between mt-1.5 pt-1.5 border-t border-border/60 text-muted-foreground/90">
                     <span>{statusLog.length} step{statusLog.length !== 1 ? 's' : ''}</span>
                     <span className="tabular-nums">{elapsedSeconds}s elapsed</span>
                   </div>
@@ -1451,7 +1750,7 @@ After updating the file (or if no update is needed), present your final answer.`
         <div className="max-w-3xl mx-auto pointer-events-auto">
           <form
             onSubmit={handleSubmit}
-            className="flex items-center gap-2 bg-popover border border-border rounded-lg p-2 shadow-lg hover:border-muted-foreground/50 transition-colors focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20"
+            className="flex items-center gap-2 bg-popover border border-border rounded-lg p-2 shadow-lg hover:border-muted-foreground/50 transition-colors focus-within:border-primary focus-within:ring-2 focus-within:ring-ring/30"
           >
             {messages.length > 0 && (
               <button

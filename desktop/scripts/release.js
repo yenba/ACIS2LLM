@@ -58,6 +58,18 @@ console.log('✅ Updated Cargo.toml');
 console.log('\n🚀 Building Tauri App... (This may take a minute)');
 const buildEnv = { ...process.env };
 delete buildEnv.CI;
+
+// Use a stable signing identity if one is available so macOS Keychain
+// "Always Allow" decisions persist across app updates. Ad-hoc signatures
+// change with every build and force the Keychain password prompt again.
+if (!buildEnv.APPLE_SIGNING_IDENTITY) {
+  const identityResult = spawnSync('security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' });
+  const match = identityResult.status === 0 ? identityResult.stdout.match(/"([^"]+)"/) : null;
+  if (match) {
+    buildEnv.APPLE_SIGNING_IDENTITY = match[1];
+    console.log(`🔐 Signing with: ${match[1]}`);
+  }
+}
 const buildResult = spawnSync('npm', ['run', 'tauri', 'build'], {
   stdio: 'inherit',
   cwd: rootDir,

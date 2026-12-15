@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acis-chat"
-version = "0.1.41"
+version = "0.1.50"
 dependencies = [
  "keyring",
  "log",
