@@ -3,10 +3,11 @@ export interface CliArgs {
   model?: string;
   mode: "text" | "json";
   listModels: boolean;
+  promptStdin: boolean;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
-  const args: CliArgs = { mode: "text", listModels: false };
+  const args: CliArgs = { mode: "text", listModels: false, promptStdin: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     switch (a) {
@@ -22,6 +23,9 @@ export function parseArgs(argv: string[]): CliArgs {
         break;
       case "--list-models":
         args.listModels = true;
+        break;
+      case "--prompt-stdin":
+        args.promptStdin = true;
         break;
     }
   }

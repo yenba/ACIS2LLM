@@ -8,6 +8,7 @@ describe("parseArgs", () => {
       model: "anthropic/claude-sonnet-5",
       mode: "json",
       listModels: false,
+      promptStdin: false,
     });
   });
 
@@ -22,5 +23,9 @@ describe("parseArgs", () => {
 
   test("accepts --prompt long form", () => {
     expect(parseArgs(["--prompt", "x", "--model", "m"]).prompt).toBe("x");
+  });
+
+  test("parses --prompt-stdin", () => {
+    expect(parseArgs(["--prompt-stdin", "--model", "m"]).promptStdin).toBe(true);
   });
 });

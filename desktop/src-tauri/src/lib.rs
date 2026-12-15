@@ -16,6 +16,15 @@ struct AppState {
     active_process: Arc<ProcessSlot>,
 }
 
+fn spawn_stdin_writer(mut stdin: std::process::ChildStdin, data: String) {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Err(e) = stdin.write_all(data.as_bytes()) {
+            log::debug!("sidecar stdin write failed: {}", e);
+        }
+    });
+}
+
 // Build an environment with expanded PATH so omp/bun work when launched from Applications
 fn get_expanded_env() -> Vec<(String, String)> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
@@ -196,9 +205,10 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
         if message.chars().count() > 80 { "…" } else { "" }
     );
 
-    args.extend(["-p", &full_prompt, "--model", &model, "--mode", "json"].map(String::from));
+    args.extend(["--prompt-stdin", "--model", &model, "--mode", "json"].map(String::from));
     let mut child = Command::new(&prog)
         .args(&args)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .envs(sidecar_env(&app))
@@ -209,11 +219,13 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
             msg
         })?;
 
+    let stdin = child.stdin.take().ok_or("Failed to capture stdin")?;
     let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
     let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
 
     let proc = state.active_process.clone();
     proc.install(&request_id, child);
+    spawn_stdin_writer(stdin, full_prompt);
 
     // Collect stderr on its own thread so an errored model doesn't hang silently.
     let stderr_handle = std::thread::spawn(move || {
@@ -370,11 +382,12 @@ async fn generate_title(app: AppHandle, message: String, model: String) -> Resul
         "Generate a concise title for a weather-data conversation that begins with the user message below. Return only the title, with no quotes, markdown, or trailing punctuation, in the exact format 'Location, ST - Topic'. Use the US city and state when the message mentions or implies one; otherwise use a short location label. Keep the topic to 2-6 words in Title Case. Examples: 'Denver, CO - Winter Snowfall Probability', 'Miami, FL - Historical Hurricane Records'. If the message is a greeting or unrelated to weather, use a short title in Title Case. Message: {}",
         message
     );
-    args.extend(["-p".into(), prompt, "--model".into(), model]);
+    args.extend(["--prompt-stdin".into(), "--model".into(), model]);
 
     let mut child = Command::new(&prog)
         .args(&args)
         .envs(sidecar_env(&app))
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -383,8 +396,10 @@ async fn generate_title(app: AppHandle, message: String, model: String) -> Resul
             log::error!("generate_title: {}", msg);
             msg
         })?;
+    let stdin_pipe = child.stdin.take().ok_or("Failed to capture stdin")?;
     let stdout_pipe = child.stdout.take().ok_or("Failed to capture stdout")?;
     let stderr_pipe = child.stderr.take().ok_or("Failed to capture stderr")?;
+    spawn_stdin_writer(stdin_pipe, prompt);
     let stdout_handle = std::thread::spawn(move || {
         let mut buf = String::new();
         let mut reader = BufReader::new(stdout_pipe);

@@ -10,8 +10,12 @@ async function main() {
     return;
   }
 
+  if (args.promptStdin) {
+    args.prompt = await Bun.stdin.text();
+  }
+
   if (!args.prompt || !args.model) {
-    console.error("Error: --prompt and --model are required");
+    console.error("Error: a prompt (--prompt or --prompt-stdin) and --model are required");
     process.exit(1);
   }
 
