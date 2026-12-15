@@ -71,9 +71,12 @@ fn resolve_sidecar() -> (String, Vec<String>) {
 fn sidecar_env(app: &AppHandle) -> Vec<(String, String)> {
     let mut env = get_expanded_env();
 
+    crate::local_provider::migrate_legacy_for_app(app);
     if let Ok(data_dir) = app.path().app_data_dir() {
-        env.push(("ACIS_DATA_DIR".into(), data_dir.join("sidecar").to_string_lossy().into()));
-        env.push(("ACIS_WORKSPACE_DIR".into(), data_dir.join("workspace").to_string_lossy().into()));
+        let sidecar_data_dir = data_dir.join("sidecar");
+        env.push(("ACIS_DATA_DIR".into(), sidecar_data_dir.to_string_lossy().into_owned()));
+        env.push(("ACIS_WORKSPACE_DIR".into(), data_dir.join("workspace").to_string_lossy().into_owned()));
+        env.push(("PI_CODING_AGENT_DIR".into(), sidecar_data_dir.join("pi-agent").to_string_lossy().into_owned()));
     }
     if let Ok(resource_dir) = app.path().resource_dir() {
         let uv = resource_dir.join("uv");

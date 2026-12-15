@@ -8,7 +8,7 @@ None open.
 
 ## Bug Risks
 
-- [ ] Isolate local-provider `models.json` from global pi config. The desktop app writes `~/.pi/agent/models.json` from `local_provider.rs`, and every sidecar `ModelRuntime.create()` omits `modelsPath`, so the app reads global pi models and clobbers global pi local-provider config. Move app reads/writes to `<app data>/sidecar/pi-agent/models.json`, migrate an existing `providers.local` entry from the legacy path without touching the legacy file, and keep writes atomic.
+- [x] Isolate local-provider `models.json` from global pi config. The desktop app writes `~/.pi/agent/models.json` from `local_provider.rs`, and every sidecar `ModelRuntime.create()` omits `modelsPath`, so the app reads global pi models and clobbers global pi local-provider config. Move app reads/writes to `<app data>/sidecar/pi-agent/models.json`, migrate an existing `providers.local` entry from the legacy path without touching the legacy file, and keep writes atomic.
 - [ ] Fix `ask_omp` active-process handle race and unreaped children. `active_process` stores only `Option<Child>`, so an older request thread can take and wait on a newer request's child; `stop_omp` and replacement kills drop children without reaping them. Tag the handle with its request id, only reclaim a matching child, and reap killed children.
 - [ ] Bound bash tool output memory and kill the full process tree on timeout. `createSandboxedBash` buffers unbounded stdout/stderr before truncating to 50 KB, and killing only `sandbox-exec` can leave descendants holding the pipes open so `execute` hangs past the timeout.
 - [ ] Validate stored conversations and messages on load. `loadStoredConversations` accepts any `messages` array, so a non-string message content in `localStorage` crashes startup in `deriveFallbackTitle` / rendering.
@@ -18,7 +18,7 @@ None open.
 ## Test Coverage Gaps
 
 - [ ] Add automated tests for desktop frontend pure helpers (title normalization/formatting and stored-conversation sanitization).
-- [ ] Add a regression test for the local-provider isolation path on both the sidecar and Rust sides.
+- [x] Add a regression test for the local-provider isolation path on both the sidecar and Rust sides.
 
 ## Quick Wins
 

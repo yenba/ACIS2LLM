@@ -16,7 +16,10 @@ export interface SessionOptions {
 
 export async function buildSession(modelSelector: string, opts: SessionOptions) {
   const agentDir = opts.agentDir ?? initEnv().agentDir;
-  const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json") });
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: join(agentDir, "models.json"),
+  });
 
   const slash = modelSelector.indexOf("/");
   if (slash < 1) {

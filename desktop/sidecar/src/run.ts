@@ -28,7 +28,10 @@ export async function runJson(prompt: string, model: string): Promise<void> {
 
 export async function runText(prompt: string, model: string): Promise<void> {
   const env = initEnv();
-  const modelRuntime = await ModelRuntime.create({ authPath: join(env.agentDir, "auth.json") });
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(env.agentDir, "auth.json"),
+    modelsPath: join(env.agentDir, "models.json"),
+  });
   const slash = model.indexOf("/");
   if (slash < 1) {
     throw new Error(`model not found: ${model} (expected provider/model-id)`);

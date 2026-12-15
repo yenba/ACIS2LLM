@@ -19,8 +19,11 @@ const SUPPORTED_PROVIDERS = new Set([
 
 export async function listModels(agentDir?: string): Promise<{ models: ModelEntry[] }> {
   const dir = agentDir ?? initEnv().agentDir;
-  const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json") });
-  // Only models whose provider has a usable API key (env var or ~/.pi auth).
+  const runtime = await ModelRuntime.create({
+    authPath: join(dir, "auth.json"),
+    modelsPath: join(dir, "models.json"),
+  });
+  // Only models whose provider has a usable key in this app's isolated auth/env.
   const available = await runtime.getAvailable();
   const models = available
     .filter((m) => SUPPORTED_PROVIDERS.has(m.provider))
