@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 
-const DEFAULT_MAX_OUTPUT = 50_000;
+export const DEFAULT_MAX_OUTPUT = 50_000;
 
 /**
  * SBPL profile: everything allowed except file writes, which are limited to
