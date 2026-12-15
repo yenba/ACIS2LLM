@@ -1,16 +1,17 @@
 mod keys;
 mod local_provider;
+mod process;
 
 use tauri::{AppHandle, Emitter, Manager, State};
-use std::process::{Command, Stdio, Child};
+use std::process::{Command, Stdio};
 use std::io::{BufRead, BufReader, Read};
-use parking_lot::Mutex;
 use std::sync::Arc;
+use process::ProcessSlot;
 
 struct AppState {
     // Arc so the streaming thread can reclaim the child to read its exit status,
-    // while `stop_omp` can still lock the same handle to kill it.
-    active_process: Arc<Mutex<Option<Child>>>,
+    // while `stop_omp` can still stop the same process.
+    active_process: Arc<ProcessSlot>,
 }
 
 // Build an environment with expanded PATH so omp/bun work when launched from Applications
@@ -210,13 +211,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
     let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
 
     let proc = state.active_process.clone();
-    {
-        let mut p = proc.lock();
-        if let Some(mut old) = p.take() {
-            let _ = old.kill();
-        }
-        *p = Some(child);
-    }
+    proc.install(&request_id, child);
 
     // Collect stderr on its own thread so an errored model doesn't hang silently.
     let stderr_handle = std::thread::spawn(move || {
@@ -297,7 +292,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
 
         // Reclaim the child to read its exit status. If it's already gone, `stop_omp`
         // cancelled it — that's not an error.
-        let child_opt = proc.lock().take();
+        let child_opt = proc.take(&request_id);
         match child_opt {
             Some(mut child) => {
                 let status = child.wait();
@@ -438,11 +433,7 @@ async fn generate_title(app: AppHandle, message: String, model: String) -> Resul
 
 #[tauri::command]
 async fn stop_omp(state: State<'_, AppState>) -> Result<(), String> {
-    let mut p = state.active_process.lock();
-    if let Some(mut child) = p.take() {
-        log::info!("stop_omp: killing active omp process");
-        let _ = child.kill();
-    }
+    state.active_process.stop();
     Ok(())
 }
 
@@ -486,7 +477,7 @@ pub fn run() {
                 .build(),
         )
         .manage(AppState {
-            active_process: Arc::new(Mutex::new(None)),
+            active_process: Arc::new(ProcessSlot::new()),
         })
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
