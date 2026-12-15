@@ -116,9 +116,10 @@ export function applyGeneratedTitle(
   conversations: Conversation[],
   id: string,
   cleanTitle: string,
-  _expectedRevision: number,
-  _revisions: TitleRevisions,
+  expectedRevision: number,
+  revisions: TitleRevisions,
 ): Conversation[] {
+  if (titleRevision(revisions, id) !== expectedRevision) return conversations;
   return conversations.map((c) => (c.id === id ? { ...c, title: cleanTitle } : c));
 }
 

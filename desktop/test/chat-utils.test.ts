@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyGeneratedTitle,
+  bumpTitleRevision,
   deriveFallbackTitle,
   loadStoredConversations,
   normalizeTitle,
   parseConversationTitle,
+  titleRevision,
+  type Conversation,
+  type TitleRevisions,
 } from "../src/chat-utils";
 
 function storageWith(value: string | null) {
@@ -155,5 +160,33 @@ describe("loadStoredConversations", () => {
     expect(loadStoredConversations(storageWith("not json"))).toEqual([]);
     expect(load({ not: "array" })).toEqual([]);
     expect(loadStoredConversations(storageWith(null))).toEqual([]);
+  });
+});
+
+describe("generated title revisions", () => {
+  const base: Conversation[] = [
+    {
+      id: "c1",
+      title: "Fallback title",
+      updatedAt: 1,
+      messages: [{ role: "user", content: "hi" }],
+    },
+  ];
+
+  test("applies a generated title when no manual rename happened", () => {
+    const revisions: TitleRevisions = new Map();
+    const revision = titleRevision(revisions, "c1");
+    const result = applyGeneratedTitle(base, "c1", "Denver, CO - Snow", revision, revisions);
+    expect(result[0].title).toBe("Denver, CO - Snow");
+  });
+
+  test("keeps a manual rename that lands while title generation is in flight", () => {
+    const revisions: TitleRevisions = new Map();
+    const revision = titleRevision(revisions, "c1");
+    const renamed = base.map((c) => ({ ...c, title: "My Custom Name" }));
+    bumpTitleRevision(revisions, "c1");
+
+    const result = applyGeneratedTitle(renamed, "c1", "Generated Title", revision, revisions);
+    expect(result[0].title).toBe("My Custom Name");
   });
 });

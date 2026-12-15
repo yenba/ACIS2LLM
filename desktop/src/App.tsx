@@ -578,6 +578,7 @@ export default function App() {
     setConversations(prev => prev.filter(c => c.id !== id));
     if (currentConversationId === id) setCurrentConversationId(null);
     if (editingTitleId === id) cancelRenaming();
+    titleRevisionsRef.current.delete(id);
     if (processingConversationIdRef.current === id) handleStop();
   }
 

@@ -13,7 +13,7 @@ None open.
 - [x] Bound bash tool output memory and kill the full process tree on timeout. `createSandboxedBash` buffers unbounded stdout/stderr before truncating to 50 KB, and killing only `sandbox-exec` can leave descendants holding the pipes open so `execute` hangs past the timeout.
 - [x] Validate stored conversations and messages on load. `loadStoredConversations` accepts any `messages` array, so a non-string message content in `localStorage` crashes startup in `deriveFallbackTitle` / rendering.
 - [x] Pass long prompts to the sidecar over stdin instead of argv. `ask_omp` puts system prompt + full history in `-p`, which hits macOS `ARG_MAX` on long chats and exposes message text in the process list.
-- [ ] Guard generated titles from overwriting a manual rename. A late `generate_title` response unconditionally replaces the conversation title even if the user renamed it while generation was in flight.
+- [x] Guard generated titles from overwriting a manual rename. A late `generate_title` response unconditionally replaces the conversation title even if the user renamed it while generation was in flight.
 
 ## Test Coverage Gaps
 
