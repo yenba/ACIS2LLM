@@ -9,10 +9,10 @@
     "compile": "bun build --compile src/main.ts --outfile ../src-tauri/binaries/pi-sidecar-aarch64-apple-darwin"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^0.80.3",
-    "@sinclair/typebox": "^0.34.49"
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "typebox": "^1.4.9"
   },
   "devDependencies": {
-    "bun-types": "^1.3.14"
+    "bun-types": "1.4.5"
   }
 }

@@ -1,6 +1,5 @@
 import {
-  AuthStorage,
-  ModelRegistry,
+  ModelRuntime,
   SessionManager,
   createAgentSession,
 } from "@earendil-works/pi-coding-agent";
@@ -15,8 +14,7 @@ export interface SessionOptions {
 }
 
 export async function buildSession(modelSelector: string, opts: SessionOptions) {
-  const authStorage = AuthStorage.create();
-  const modelRegistry = ModelRegistry.create(authStorage);
+  const modelRuntime = await ModelRuntime.create();
 
   const slash = modelSelector.indexOf("/");
   if (slash < 1) {
@@ -24,14 +22,13 @@ export async function buildSession(modelSelector: string, opts: SessionOptions) 
   }
   const provider = modelSelector.slice(0, slash);
   const modelId = modelSelector.slice(slash + 1);
-  const model = modelRegistry.find(provider, modelId);
+  const model = modelRuntime.getModel(provider, modelId);
   if (!model) {
     throw new Error(`model not found: ${modelSelector}`);
   }
 
   const { session } = await createAgentSession({
-    authStorage,
-    modelRegistry,
+    modelRuntime,
     model,
     cwd: opts.cwd,
     agentDir: opts.agentDir,

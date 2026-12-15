@@ -1,5 +1,5 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import { truncateOutput } from "./sandbox";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
