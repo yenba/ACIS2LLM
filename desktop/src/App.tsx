@@ -1055,7 +1055,12 @@ export default function App() {
 
       {/* Settings Modal (Full Screen Overlay) */}
       {isSettingsOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4 animate-in fade-in">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 backdrop-blur-sm p-4 animate-in fade-in"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) startWindowDrag(e);
+          }}
+        >
           <div className="bg-card border border-border rounded-lg shadow-2xl w-full max-w-5xl h-[80vh] flex flex-col overflow-hidden animate-in zoom-in-95">
             {/* Modal Header */}
             <div className="flex items-center justify-between px-6 py-4 border-b border-border" onMouseDown={startWindowDrag}>
