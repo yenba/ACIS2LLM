@@ -6,6 +6,23 @@ export interface CliArgs {
   promptStdin: boolean;
 }
 
+const KNOWN_FLAGS = new Set([
+  "-p",
+  "--prompt",
+  "--model",
+  "--mode",
+  "--list-models",
+  "--prompt-stdin",
+]);
+
+function requireValue(argv: string[], index: number, flag: string): string {
+  const value = argv[index + 1];
+  if (value === undefined || KNOWN_FLAGS.has(value)) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return value;
+}
+
 export function parseArgs(argv: string[]): CliArgs {
   const args: CliArgs = { mode: "text", listModels: false, promptStdin: false };
   for (let i = 0; i < argv.length; i++) {
@@ -13,14 +30,22 @@ export function parseArgs(argv: string[]): CliArgs {
     switch (a) {
       case "-p":
       case "--prompt":
-        args.prompt = argv[++i];
+        args.prompt = requireValue(argv, i, a);
+        i++;
         break;
       case "--model":
-        args.model = argv[++i];
+        args.model = requireValue(argv, i, a);
+        i++;
         break;
-      case "--mode":
-        args.mode = argv[++i] === "json" ? "json" : "text";
+      case "--mode": {
+        const value = requireValue(argv, i, a);
+        if (value !== "text" && value !== "json") {
+          throw new Error(`invalid --mode value: ${value}`);
+        }
+        args.mode = value;
+        i++;
         break;
+      }
       case "--list-models":
         args.listModels = true;
         break;

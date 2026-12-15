@@ -28,4 +28,17 @@ describe("parseArgs", () => {
   test("parses --prompt-stdin", () => {
     expect(parseArgs(["--prompt-stdin", "--model", "m"]).promptStdin).toBe(true);
   });
+
+  test("rejects missing or flag-like values", () => {
+    expect(() => parseArgs(["--model"])).toThrow("--model requires a value");
+    expect(() => parseArgs(["--mode"])).toThrow("--mode requires a value");
+    expect(() => parseArgs(["-p", "--model", "m"])).toThrow("-p requires a value");
+    expect(() => parseArgs(["--prompt", "--list-models"])).toThrow(
+      "--prompt requires a value",
+    );
+  });
+
+  test("rejects unknown mode values", () => {
+    expect(() => parseArgs(["--mode", "bogus"])).toThrow("invalid --mode value: bogus");
+  });
 });
