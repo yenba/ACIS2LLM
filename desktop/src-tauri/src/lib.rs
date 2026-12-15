@@ -60,12 +60,6 @@ fn get_expanded_env() -> Vec<(String, String)> {
     env
 }
 
-// Helper to resolve omp path
-
-
-/// Map raw omp stderr into a short, user-friendly message.
-/// The full stderr is always written to the log; this is only what we show in the UI.
-
 /// Locate the sidecar. Release builds use the bundled binary next to the app
 /// executable (Tauri externalBin). Debug builds run the TypeScript source via bun.
 fn resolve_sidecar() -> (String, Vec<String>) {
@@ -125,6 +119,8 @@ fn sidecar_env(app: &AppHandle) -> Vec<(String, String)> {
     env
 }
 
+/// Map raw omp stderr into a short, user-friendly message.
+/// The full stderr is always written to the log; this is only what we show in the UI.
 fn classify_omp_error(stderr: &str) -> String {
     let s = stderr.to_lowercase();
     if s.contains("no api key") {

@@ -28,7 +28,7 @@ pub fn sanitize_title(raw: &str) -> Option<String> {
     }
     title = trim_wrappers(title.trim()).trim().to_string();
 
-    title = title.replace('–', " - ").replace('—', " - ");
+    title = title.replace(['–', '—'], " - ");
     title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     title = trim_wrappers(&title).trim().to_string();
     while title.ends_with('.') || title.ends_with('…') {
