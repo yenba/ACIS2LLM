@@ -100,6 +100,28 @@ function sanitizeConversation(raw: unknown): Conversation | null {
   return { id: raw.id, title, updatedAt, messages };
 }
 
+export type TitleRevisions = Map<string, number>;
+
+export function titleRevision(revisions: TitleRevisions, id: string): number {
+  return revisions.get(id) ?? 0;
+}
+
+export function bumpTitleRevision(revisions: TitleRevisions, id: string): number {
+  const next = titleRevision(revisions, id) + 1;
+  revisions.set(id, next);
+  return next;
+}
+
+export function applyGeneratedTitle(
+  conversations: Conversation[],
+  id: string,
+  cleanTitle: string,
+  _expectedRevision: number,
+  _revisions: TitleRevisions,
+): Conversation[] {
+  return conversations.map((c) => (c.id === id ? { ...c, title: cleanTitle } : c));
+}
+
 export function loadStoredConversations(
   storage: Pick<Storage, "getItem"> = localStorage,
 ): Conversation[] {

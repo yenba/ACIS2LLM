@@ -11,7 +11,11 @@ import {
   normalizeTitle,
   deriveFallbackTitle,
   parseConversationTitle,
+  applyGeneratedTitle,
+  bumpTitleRevision,
+  titleRevision,
   type Conversation,
+  type TitleRevisions,
 } from "./chat-utils";
 import "./App.css";
 
@@ -126,6 +130,7 @@ export default function App() {
   const processingConversationIdRef = useRef<string | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
   const modelsRequestSeqRef = useRef(0);
+  const titleRevisionsRef = useRef<TitleRevisions>(new Map());
   
   useEffect(() => {
     localStorage.setItem("omp-conversations", JSON.stringify(conversations));
@@ -563,6 +568,7 @@ export default function App() {
     const trimmed = titleDraft.trim();
     if (trimmed) {
       const nextTitle = normalizeTitle(trimmed);
+      bumpTitleRevision(titleRevisionsRef.current, id);
       setConversations(prev => prev.map(c => c.id === id ? { ...c, title: nextTitle } : c));
     }
     cancelRenaming();
@@ -889,21 +895,23 @@ export default function App() {
     let newConversations = [...conversations];
     
     if (!activeId) {
-      activeId = crypto.randomUUID();
+      const newId = crypto.randomUUID();
+      activeId = newId;
       const newConv: Conversation = {
-        id: activeId,
+        id: newId,
         title: deriveFallbackTitle(messageText),
         updatedAt: Date.now(),
         messages: [{ role: "user", content: messageText }]
       };
       newConversations = [newConv, ...newConversations];
-      setCurrentConversationId(activeId);
+      setCurrentConversationId(newId);
       
       if (effectiveTitleModel) {
+        const revision = titleRevision(titleRevisionsRef.current, newId);
         invoke<string>("generate_title", { message: messageText, model: resolveModelArg(effectiveTitleModel) })
           .then(title => {
             const clean = normalizeTitle(title);
-            setConversations(prev => prev.map(c => c.id === activeId ? { ...c, title: clean } : c));
+            setConversations(prev => applyGeneratedTitle(prev, newId, clean, revision, titleRevisionsRef.current));
           })
           .catch(console.error);
       }
@@ -1457,10 +1465,11 @@ export default function App() {
                           try {
                             for (const c of [...conversations]) {
                               if (c.messages.length > 0) {
+                                 const revision = titleRevision(titleRevisionsRef.current, c.id);
                                  try {
                                    const title = await invoke<string>("generate_title", { message: c.messages[0].content, model: resolveModelArg(effectiveTitleModel) });
                                    const clean = normalizeTitle(title);
-                                   setConversations(prev => prev.map(pc => pc.id === c.id ? { ...pc, title: clean } : pc));
+                                   setConversations(prev => applyGeneratedTitle(prev, c.id, clean, revision, titleRevisionsRef.current));
                                  } catch(e) { console.error(e); }
                               }
                             }
