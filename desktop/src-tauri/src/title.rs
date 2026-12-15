@@ -1,16 +1,36 @@
+const WRAPPERS: &[char] = &[
+    '"', '\'', '`', '“', '”', '‘', '’', '*', '_',
+];
+
+fn trim_wrappers(s: &str) -> &str {
+    s.trim_matches(|c| WRAPPERS.contains(&c))
+}
+
 pub fn sanitize_title(raw: &str) -> Option<String> {
-    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let mut title = line
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”'))
-        .to_string();
-    if let Some(rest) = title.strip_prefix("Title:").or_else(|| title.strip_prefix("title:")) {
-        title = rest.trim().to_string();
+    let mut title = raw.lines().map(str::trim).find(|l| !l.is_empty())?.to_string();
+
+    // Strip leading markdown heading markers ("# Title", "## Title").
+    let without_heading = title.trim_start_matches('#');
+    if without_heading.len() != title.len()
+        && without_heading.chars().next().is_some_and(char::is_whitespace)
+    {
+        title = without_heading.trim_start().to_string();
     }
+
+    title = trim_wrappers(title.trim()).trim().to_string();
+    if title.to_ascii_lowercase().starts_with("title:") {
+        title = title
+            .chars()
+            .skip("title:".len())
+            .collect::<String>()
+            .trim()
+            .to_string();
+    }
+    title = trim_wrappers(title.trim()).trim().to_string();
+
     title = title.replace('–', " - ").replace('—', " - ");
     title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    title = title
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '“' | '”'))
-        .to_string();
+    title = trim_wrappers(&title).trim().to_string();
     while title.ends_with('.') || title.ends_with('…') {
         title.pop();
     }

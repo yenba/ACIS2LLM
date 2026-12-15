@@ -4,6 +4,8 @@ mod process;
 #[cfg(test)]
 mod process_tests;
 mod title;
+#[cfg(test)]
+mod title_tests;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use std::process::{Command, Stdio};
