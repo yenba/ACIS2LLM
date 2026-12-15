@@ -6,10 +6,13 @@ import { listModels } from "../src/models";
 
 const dirs: string[] = [];
 const savedGlobalAgentDir = process.env.PI_CODING_AGENT_DIR;
+const savedOpenCodeKey = process.env.OPENCODE_API_KEY;
 
 afterEach(() => {
   if (savedGlobalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = savedGlobalAgentDir;
+  if (savedOpenCodeKey === undefined) delete process.env.OPENCODE_API_KEY;
+  else process.env.OPENCODE_API_KEY = savedOpenCodeKey;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -46,5 +49,23 @@ describe("listModels custom provider isolation", () => {
     );
     expect(local).toBeDefined();
     expect(local?.selector).toBe("local/__acis_local_test__");
+  });
+});
+
+describe("listModels display names", () => {
+  test("uses the current OpenCode Go name for deepseek-v4.1-flash", async () => {
+    const appDir = mkdtempSync(join(tmpdir(), "acis-models-"));
+    dirs.push(appDir);
+    writeFileSync(join(appDir, "auth.json"), "{}");
+    process.env.PI_CODING_AGENT_DIR = appDir;
+    process.env.OPENCODE_API_KEY = "test-key";
+
+    const { models } = await listModels(appDir);
+    const flash = models.find(
+      (m) => m.provider === "opencode-go" && m.id === "deepseek-v4.1-flash",
+    );
+    expect(flash).toBeDefined();
+    expect(flash?.name).toBe("DeepSeek V4.1 Flash 1214");
+    expect(flash?.selector).toBe("opencode-go/deepseek-v4.1-flash");
   });
 });

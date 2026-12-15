@@ -17,6 +17,12 @@ const SUPPORTED_PROVIDERS = new Set([
   "local",
 ]);
 
+// Bundled pi-ai catalog labels deepseek-v4.1-flash as the older 1017 name;
+// OpenCode Go now serves the same id as DeepSeek V4.1 Flash 1214.
+const MODEL_NAME_OVERRIDES: Record<string, string> = {
+  "opencode-go/deepseek-v4.1-flash": "DeepSeek V4.1 Flash 1214",
+};
+
 export async function listModels(agentDir?: string): Promise<{ models: ModelEntry[] }> {
   const dir = agentDir ?? initEnv().agentDir;
   const runtime = await ModelRuntime.create({
@@ -27,11 +33,14 @@ export async function listModels(agentDir?: string): Promise<{ models: ModelEntr
   const available = await runtime.getAvailable();
   const models = available
     .filter((m) => SUPPORTED_PROVIDERS.has(m.provider))
-    .map((m) => ({
-      id: m.id,
-      selector: `${m.provider}/${m.id}`,
-      name: m.name ?? m.id,
-      provider: m.provider,
-    }));
+    .map((m) => {
+      const selector = `${m.provider}/${m.id}`;
+      return {
+        id: m.id,
+        selector,
+        name: MODEL_NAME_OVERRIDES[selector] ?? m.name ?? m.id,
+        provider: m.provider,
+      };
+    });
   return { models };
 }
