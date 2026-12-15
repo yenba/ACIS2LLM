@@ -131,6 +131,7 @@ export default function App() {
   const activeRequestIdRef = useRef<string | null>(null);
   const modelsRequestSeqRef = useRef(0);
   const titleRevisionsRef = useRef<TitleRevisions>(new Map());
+  const localUrlEditVersionRef = useRef(0);
   
   useEffect(() => {
     localStorage.setItem("omp-conversations", JSON.stringify(conversations));
@@ -205,10 +206,13 @@ export default function App() {
   };
 
   const refreshKeyStatus = async () => {
+    const localUrlVersion = localUrlEditVersionRef.current;
     try { 
       setKeyStatus(await invoke<KeyStatus[]>("get_api_key_status"));
       const url = await invoke<string | null>("get_local_provider");
-      setLocalUrl(url ?? "");
+      if (localUrlEditVersionRef.current === localUrlVersion) {
+        setLocalUrl(url ?? "");
+      }
     }
     catch (e) { console.error("get_api_key_status failed", e); }
   };
@@ -245,6 +249,7 @@ export default function App() {
   };
 
   const saveLocalProvider = async () => {
+    localUrlEditVersionRef.current += 1;
     setLocalBusy(true);
     setLocalStatusMsg(null);
     try {
@@ -1280,7 +1285,11 @@ export default function App() {
                             <input
                               type="text"
                               value={localUrl}
-                              onChange={(e) => setLocalUrl(e.target.value)}
+                              onChange={(e) => {
+                                localUrlEditVersionRef.current += 1;
+                                setLocalStatusMsg(null);
+                                setLocalUrl(e.target.value);
+                              }}
                               placeholder="http://localhost:11434/v1"
                               className="flex-1 px-3 py-2 text-sm rounded-md border border-input bg-secondary/50 text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
                             />

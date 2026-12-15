@@ -25,4 +25,4 @@ None open.
 - [x] Strip markdown wrappers (for example `**Title**` or `# Title`) in Rust `sanitize_title`.
 - [x] Escape writable paths in `buildProfile` SBPL strings so a path containing quotes or backslashes cannot produce an invalid sandbox profile.
 - [x] Validate trailing CLI flags in the sidecar so a missing value does not silently fall back to the wrong mode/model.
-- [ ] Avoid overwriting the local-provider URL input when the settings-open refresh resolves after the user starts typing.
+- [x] Avoid overwriting the local-provider URL input when the settings-open refresh resolves after the user starts typing.
