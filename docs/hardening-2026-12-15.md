@@ -506,3 +506,48 @@ cd desktop && bun test test
 1. **Local-provider isolation and migration** (`310ee1c`): Rust and sidecar now agree on `<app data>/sidecar/pi-agent/models.json`, but this couples two languages to a directory layout. Migration only copies an existing `providers.local` entry once when the app file is absent; verify settings show the expected local URL after upgrading from a global-only config.
 2. **Active-process slot and stdin writer threads** (`849d643`, `fe53d9b`): unit tests cover request-id ownership and reaping, but the full Tauri event/stop race with large stdin prompts was not exercised live. Watch for stale `omp-done` events or a request that appears stuck on stop.
 3. **Bash timeout/process-group kill** (`954d5c7`): kills the spawned process group. Commands that deliberately daemonize with `setsid` (escaping the group) could still hold pipes past timeout; watch unusual bash commands in a live session.
+
+## Follow-up fixes after the morning report
+
+### Follow-up A — Drag from top toolbar while Settings is open
+
+**Theme:** User-reported UX bug.
+
+**Defect found:** The Settings modal's `fixed inset-0` overlay covered the main
+header drag region, so clicking the top toolbar/backdrop did nothing while
+Settings was open; only the modal header could drag the window.
+
+**Fix:** Added a mousedown handler on the Settings overlay backdrop that calls
+`startWindowDrag` only when the click target is the backdrop itself, leaving
+modal contents non-draggable.
+
+**Red-proof:** `Red-proof: none — not unit-testable (Tauri window drag lifecycle).`
+`Manual check: open Settings, drag from the top toolbar/backdrop outside the modal; the window must move, dragging the modal header must still work, and dragging inside the modal body must not move it.`
+
+**Verification:** `cd desktop && npm run build` (✓ built in 162ms); `cd desktop && bun test test` (38 pass, 0 fail).
+
+**Commits:** `4c169c4` (fix), `a17c280` (release 0.1.52)
+
+### Follow-up B — DeepSeek V4.1 Flash display name
+
+**Theme:** User-reported stale model name.
+
+**Defect found:** Bundled pi-ai 1.10.0 labeled OpenCode Go's
+`deepseek-v4.1-flash` as "DeepSeek V4.1 Flash 1017", while OpenCode Go now
+serves that id as "DeepSeek V4.1 Flash 1214".
+
+**Fix:** Added a model display-name override in `models.ts` for
+`opencode-go/deepseek-v4.1-flash`; the id and selector remain unchanged. Added
+a sidecar test for the displayed name.
+
+**Red-proof:** `Red-proof: desktop/sidecar test/models.test.ts "uses the current OpenCode Go name for deepseek-v4.1-flash" — expected "DeepSeek V4.1 Flash 1214" but received "DeepSeek V4.1 Flash 1017" (pre-fix).`
+
+**Verification:** sidecar `tsc --noEmit` clean; `bun test` 29 pass, 0 fail;
+released **0.1.53** to `~/Applications/ACIS Chat.app` and verified
+`CFBundleShortVersionString` = 0.1.53.
+
+**Commits:** `0640468` (fix), `039826c` (release 0.1.53)
+
+### Additional manual check
+
+- `Manual check: open Settings, drag from the top toolbar/backdrop outside the modal; the window must move, dragging the modal header must still work, and dragging inside the modal body must not move it.`
