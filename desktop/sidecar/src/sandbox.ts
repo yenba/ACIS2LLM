@@ -7,6 +7,14 @@ export const DEFAULT_MAX_OUTPUT = 50_000;
  * the given directories (plus /dev for tty/null). Later rules take precedence,
  * so the allow-list must follow the deny.
  */
+function escapeSbplString(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
+}
+
 export function buildProfile(writablePaths: string[]): string {
   const canonical = writablePaths.map((p) => {
     try {
@@ -15,7 +23,9 @@ export function buildProfile(writablePaths: string[]): string {
       return p;
     }
   });
-  const subpaths = [...canonical, "/dev"].map((p) => `  (subpath "${p}")`).join("\n");
+  const subpaths = [...canonical, "/dev"]
+    .map((p) => `  (subpath "${escapeSbplString(p)}")`)
+    .join("\n");
   return [
     "(version 1)",
     "(allow default)",

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, existsSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildProfile, truncateOutput } from "../src/sandbox";
@@ -49,5 +49,31 @@ describe("sandbox-exec enforcement", () => {
     );
     expect(blocked.exitCode).not.toBe(0);
     expect(existsSync(`${outside}/nope.txt`)).toBe(false);
+  });
+
+  test("escapes quotes and backslashes in writable paths", () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "sbx-escape-")));
+    try {
+      const ws = join(base, 'weird-"quo\\te"');
+      mkdirSync(ws);
+      const profilePath = join(base, "profile.sb");
+      writeFileSync(profilePath, buildProfile([ws]));
+      const target = join(ws, "ok.txt");
+      const result = Bun.spawnSync([
+        "sandbox-exec",
+        "-f",
+        profilePath,
+        "/bin/bash",
+        "-c",
+        'touch "$1"',
+        "bash",
+        target,
+      ]);
+      expect(result.stderr.toString()).not.toContain("syntax error");
+      expect(result.exitCode).toBe(0);
+      expect(existsSync(target)).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
