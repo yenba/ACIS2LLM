@@ -106,6 +106,10 @@ export function initEnv(): SidecarEnv {
     PATH: uvDir ? `${uvDir}:${basePath}` : basePath,
     UV_CACHE_DIR: uvCache,
     UV_PYTHON_INSTALL_DIR: uvPython,
+    // Use only uv's own Python (kept in uvPython), never macOS's
+    // /usr/bin/python3 (3.9), which acis2llm does not support.
+    UV_MANAGED_PYTHON: "1",
+    UV_PYTHON: ">=3.11",
     MPLCONFIGDIR: mplCache,
     ...(existsSync(requirements) ? { ACIS_REQUIREMENTS: requirements } : {}),
   };
