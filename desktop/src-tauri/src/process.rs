@@ -81,7 +81,7 @@ impl ProcessSlot {
     pub fn stop(&self) {
         let old = self.active.lock().take();
         if let Some(old) = old {
-            log::info!("stop_omp: killing active omp process");
+            log::info!("stop_agent: killing the active agent process");
             kill_and_reap(old.child);
         }
     }
