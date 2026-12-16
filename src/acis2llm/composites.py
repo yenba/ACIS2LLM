@@ -93,10 +93,13 @@ def _clamp_to_today(iso_date):
     return min(date.fromisoformat(iso_date), date.today()).isoformat()
 
 
-def _fetch(station, start_date, end_date):
+def _fetch(station, start_date, end_date, every_year=False):
     """Fetch rows for a composite, or raise _NoData with the reason."""
     end_date = _clamp_to_today(end_date)
-    df = fetch_stations(station, start_date=start_date, end_date=end_date)
+    if every_year:
+        df = fetch_stations(station, every_year=True, start_date=start_date, end_date=end_date)
+    else:
+        df = fetch_stations(station, start_date=start_date, end_date=end_date)
     if df.empty or "Date" not in df.columns:
         failed = df.attrs.get(FAILED_STATIONS_ATTR) or []
         reason = "; ".join(f"{f['station']}: {f['reason']}" for f in failed)
@@ -536,6 +539,20 @@ def monthly_threshold_counts(station, parameter, threshold, comparison,
                                     start_year=start_year, end_year=end_year)
 
 
+def _calendar_date_window(month, day, first_year, last_year):
+    """Start and end dates for one calendar date across years, or None.
+
+    Feb 29 starts and ends on leap years, since ACIS cannot start a series
+    on a date that does not exist.
+    """
+    if (month, day) == (2, 29):
+        leap = [y for y in range(first_year, last_year + 1) if calendar.isleap(y)]
+        if not leap:
+            return None
+        first_year, last_year = leap[0], leap[-1]
+    return f"{first_year}-{month:02d}-{day:02d}", f"{last_year}-{month:02d}-{day:02d}"
+
+
 @_handle_variable_alias
 def calendar_date_records(
     station: str,
@@ -628,7 +645,11 @@ def calendar_date_records(
 
     try:
         first_year, last_year = _resolve_year_window(station, start_year, end_year)
-        df = _fetch(station, f"{first_year}-01-01", f"{last_year}-12-31")
+        window = _calendar_date_window(month, day, first_year, last_year)
+        if window is None:
+            return empty(f"No {date_label} between {first_year} and {last_year}.")
+        # One row per year for this date, not every day of every year.
+        df = _fetch(station, *window, every_year=True)
     except _NoData as e:
         return empty(str(e), error=str(e))
 
