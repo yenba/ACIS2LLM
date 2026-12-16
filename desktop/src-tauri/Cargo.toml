@@ -29,4 +29,5 @@ keyring = "4"
 reqwest = { version = "0.13", features = ["json"] }
 base64 = "0.23"
 libc = "0.2"
+url = "2"
 

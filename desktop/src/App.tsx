@@ -3,42 +3,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Send, Settings, User, Star, CheckCircle, X, Check, Plus, Trash2, Pencil, Square, ChevronDown, ChevronRight, CloudSun, Download, Copy, RefreshCw, FileText, Search } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { US_CITIES } from "./cities";
 import {
   loadStoredConversations,
   normalizeTitle,
   deriveFallbackTitle,
   parseConversationTitle,
-  extractImageReferences,
-  extractMarkdownImageReferences,
-  normalizeImageReference,
   applyGeneratedTitle,
   bumpTitleRevision,
   titleRevision,
   type Conversation,
   type TitleRevisions,
 } from "./chat-utils";
+import { BotMessageBody } from "./BotMessage";
 import "./App.css";
 
-/**
- * Sanitize LLM output for ReactMarkdown.
- * Many models (especially DeepSeek) emit raw HTML tags like
- * <span style="color:red">value</span> which react-markdown escapes
- * into visible angle-bracket text.  Strip the tags but keep their
- * text content so the data is still shown.
- */
-function sanitizeForMarkdown(raw: string): string {
-  let s = raw;
-  // Fix double-blank-line-separated table rows (common streaming artifact)
-  s = s.replace(/\|\n\n\|/g, '|\n|');
-  // Remove HTML tags but keep their text content
-  s = s.replace(/<\/?[a-z][a-z0-9]*\b[^>]*>/gi, '');
-  // Collapse leftover runs of 3+ newlines to 2
-  s = s.replace(/\n{3,}/g, '\n\n');
-  return s;
-}
 
 type Model = {
   id: string;
@@ -48,102 +27,6 @@ type Model = {
   contextWindow?: number;
 };
 
-function WorkspaceImage({
-  path,
-  alt,
-  caption = true,
-}: {
-  path: string;
-  alt?: string;
-  caption?: boolean;
-}) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    setSrc(null);
-    setFailed(false);
-    invoke<string>("load_workspace_image", { path })
-      .then((dataUrl) => {
-        if (!cancelled) setSrc(dataUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [path]);
-
-  useEffect(() => {
-    if (!expanded) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setExpanded(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [expanded]);
-
-  if (failed || !src) return null;
-
-  const previewButton = (
-    <button
-      type="button"
-      onClick={() => setExpanded(true)}
-      className={`${caption ? "" : "my-3 "}not-prose block max-w-full cursor-zoom-in rounded-lg border border-border bg-white p-1 shadow-sm transition-opacity hover:opacity-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/50`}
-      title="Click to enlarge"
-    >
-      <img
-        src={src}
-        alt={alt ?? path}
-        className="block max-h-[420px] max-w-full rounded object-contain"
-      />
-    </button>
-  );
-
-  return (
-    <>
-      {caption ? (
-        <figure className="not-prose m-0 w-fit max-w-full">
-          {previewButton}
-          <figcaption className="mt-1 font-mono text-[11px] text-muted-foreground break-all">
-            {path}
-          </figcaption>
-        </figure>
-      ) : (
-        previewButton
-      )}
-      {expanded && (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/85 p-6 backdrop-blur-sm"
-          onClick={() => setExpanded(false)}
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Image preview: ${alt ?? path}`}
-        >
-          <img
-            src={src}
-            alt={alt ?? path}
-            className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
-          />
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setExpanded(false);
-            }}
-            className="absolute right-4 top-4 rounded-md bg-black/60 p-2 text-white transition-colors hover:bg-black/80"
-            aria-label="Close image preview"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-      )}
-    </>
-  );
-}
 
 function startWindowDrag(e: ReactMouseEvent<HTMLElement>) {
   if (e.button !== 0) return;
@@ -179,7 +62,16 @@ Your bash tool automatically runs inside the workspace directory. Do not use cd 
 
 Answer with the station or location, date range, units, and what the data shows. Use tables for multi-row comparisons, and say when data is missing or incomplete.
 
-Before delivering your final answer, review your result and trajectory. If you hit an error, used a wrong API, or found a better approach, append a short tip to AGENTS.md in your workspace directory with the write or bash tool. Then present your final answer.`;
+Before delivering your final answer, review your result and trajectory. If you hit an error, used a wrong API, or found a better approach, append a short tip to AGENTS.md in your workspace directory with the bash tool. Then present your final answer.`;
+
+/** Earlier default prompts, replaced by the current default when found unchanged. */
+const PREVIOUS_DEFAULT_SYSTEM_PROMPTS = [
+  LEGACY_SYSTEM_PROMPT,
+  DEFAULT_SYSTEM_PROMPT.replace("with the bash tool.", "with the write or bash tool."),
+];
+
+/** Wait this long after the last change before saving conversations. */
+const SAVE_DEBOUNCE_MS = 750;
 
 const STATE_MAP: Record<string, string> = {
   'alabama': 'AL', 'alaska': 'AK', 'arizona': 'AZ', 'arkansas': 'AR', 'california': 'CA',
@@ -196,10 +88,12 @@ const STATE_MAP: Record<string, string> = {
 };
 
 export default function App() {
-  const [conversations, setConversations] = useState<Conversation[]>(loadStoredConversations);
-  const [currentConversationId, setCurrentConversationId] = useState<string | null>(() => {
-    return loadStoredConversations()[0]?.id ?? null;
-  });
+  // Parse stored history once at startup.
+  const [initialConversations] = useState<Conversation[]>(loadStoredConversations);
+  const [conversations, setConversations] = useState<Conversation[]>(initialConversations);
+  const [currentConversationId, setCurrentConversationId] = useState<string | null>(
+    () => initialConversations[0]?.id ?? null,
+  );
   const [editingTitleId, setEditingTitleId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
   const [regeneratingTitles, setRegeneratingTitles] = useState(false);
@@ -233,9 +127,37 @@ export default function App() {
   const titleRevisionsRef = useRef<TitleRevisions>(new Map());
   const localUrlEditVersionRef = useRef(0);
   
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const pendingSaveRef = useRef<Conversation[] | null>(null);
+
+  // Save conversations a moment after the last change, not on every streamed
+  // line. A full store must not take the window down with it.
+  const flushConversations = () => {
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    try {
+      localStorage.setItem("omp-conversations", JSON.stringify(pending));
+      setStorageError(null);
+    } catch (e) {
+      console.error("Saving conversations failed", e);
+      setStorageError("Chat history could not be saved: browser storage is full. Delete some old conversations to free space.");
+    }
+  };
+
   useEffect(() => {
-    localStorage.setItem("omp-conversations", JSON.stringify(conversations));
+    pendingSaveRef.current = conversations;
+    const timer = setTimeout(flushConversations, SAVE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
   }, [conversations]);
+
+  useEffect(() => {
+    window.addEventListener("beforeunload", flushConversations);
+    return () => {
+      window.removeEventListener("beforeunload", flushConversations);
+      flushConversations();
+    };
+  }, []);
   
   const currentConversation = conversations.find(c => c.id === currentConversationId);
   const messages = currentConversation?.messages || [];
@@ -348,21 +270,59 @@ export default function App() {
     finally { setKeyBusy(null); }
   };
 
-  const saveLocalProvider = async () => {
+  const [remoteWarning, setRemoteWarning] = useState<string | null>(null);
+
+  const saveLocalProvider = async (allowRemote = false) => {
     localUrlEditVersionRef.current += 1;
     setLocalBusy(true);
     setLocalStatusMsg(null);
+    setRemoteWarning(null);
     try {
-      await invoke("set_local_provider", { url: localUrl });
+      await invoke("set_local_provider", { url: localUrl, allowRemote });
       setLocalStatusMsg({ type: 'success', text: localUrl.trim() ? 'Connected successfully!' : 'Provider removed.' });
       await fetchModels();
     } catch (e) {
-      console.error("set_local_provider failed", e);
-      setLocalStatusMsg({ type: 'error', text: String(e) });
+      const text = String(e);
+      if (text.startsWith("REMOTE_HOST:")) {
+        // Ask before sending conversations to a host off this network.
+        setRemoteWarning(text.slice("REMOTE_HOST:".length).trim());
+      } else {
+        console.error("set_local_provider failed", e);
+        setLocalStatusMsg({ type: 'error', text });
+      }
     } finally {
       setLocalBusy(false);
     }
   };
+
+  const [agentNotes, setAgentNotes] = useState<string>("");
+  const [notesBusy, setNotesBusy] = useState(false);
+  const [confirmClearNotes, setConfirmClearNotes] = useState(false);
+
+  const loadAgentNotes = async () => {
+    try {
+      setAgentNotes(await invoke<string>("get_agent_notes"));
+    } catch (e) {
+      console.error("get_agent_notes failed", e);
+    }
+  };
+
+  const clearAgentNotes = async () => {
+    setNotesBusy(true);
+    try {
+      await invoke("clear_agent_notes");
+      setAgentNotes("");
+    } catch (e) {
+      console.error("clear_agent_notes failed", e);
+    } finally {
+      setNotesBusy(false);
+      setConfirmClearNotes(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isSettingsOpen && activeSettingsTab === 'data') loadAgentNotes();
+  }, [isSettingsOpen, activeSettingsTab]);
   const [favoriteCities, setFavoriteCities] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem("favoriteCities") || "[]"); } catch { return []; }
   });
@@ -453,10 +413,11 @@ export default function App() {
     setSelectedModel(storedSelected);
     
     const storedSystemPrompt = localStorage.getItem("omp-system-prompt");
-    const initialSystemPrompt = !storedSystemPrompt || storedSystemPrompt === LEGACY_SYSTEM_PROMPT
+    const isOldDefault = storedSystemPrompt !== null && PREVIOUS_DEFAULT_SYSTEM_PROMPTS.includes(storedSystemPrompt);
+    const initialSystemPrompt = !storedSystemPrompt || isOldDefault
       ? DEFAULT_SYSTEM_PROMPT
       : storedSystemPrompt;
-    if (storedSystemPrompt === LEGACY_SYSTEM_PROMPT) {
+    if (isOldDefault) {
       localStorage.setItem("omp-system-prompt", DEFAULT_SYSTEM_PROMPT);
     }
     setSystemPrompt(initialSystemPrompt);
@@ -1399,7 +1360,7 @@ export default function App() {
                               className="flex-1 px-3 py-2 text-sm rounded-md border border-input bg-secondary/50 text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/30"
                             />
                             <button
-                              onClick={saveLocalProvider}
+                              onClick={() => saveLocalProvider(false)}
                               disabled={localBusy}
                               className="px-3 py-2 text-xs font-medium rounded-md bg-primary text-primary-foreground disabled:opacity-50"
                             >
@@ -1410,6 +1371,27 @@ export default function App() {
                             <p className={`text-xs font-medium ${localStatusMsg.type === 'error' ? 'text-red-400' : 'text-emerald-400'}`}>
                               {localStatusMsg.text}
                             </p>
+                          )}
+                          {remoteWarning && (
+                            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-2">
+                              <p className="font-medium text-amber-600 dark:text-amber-400">{remoteWarning}</p>
+                              <p className="text-muted-foreground">Only continue if you trust this server with your questions and answers.</p>
+                              <div className="flex gap-2">
+                                <button
+                                  onClick={() => saveLocalProvider(true)}
+                                  disabled={localBusy}
+                                  className="px-3 py-1.5 font-medium rounded-md bg-amber-600 text-white disabled:opacity-50"
+                                >
+                                  Use it anyway
+                                </button>
+                                <button
+                                  onClick={() => setRemoteWarning(null)}
+                                  className="px-3 py-1.5 font-medium rounded-md bg-secondary"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1563,7 +1545,7 @@ export default function App() {
                       className="w-full flex-1 p-3 bg-secondary/50 border border-input rounded-lg text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-ring/30 resize-none min-h-[300px]"
                     />
                     <p className="text-xs text-muted-foreground mt-2">
-                      These instructions will be prepended to all future conversations.
+                      These instructions are sent as the system prompt with every future message.
                     </p>
                   </div>
                 )}
@@ -1596,6 +1578,38 @@ export default function App() {
                         </button>
                       </div>
                       <div className="pt-4 border-t border-border">
+                        <h4 className="font-medium text-sm">Agent Notes</h4>
+                        <p className="text-xs text-muted-foreground mt-1 mb-3">
+                          Tips the assistant saved for itself in AGENTS.md. They are shown to the model as hints only, never as instructions. Clear them if they look wrong or contain text you did not expect.
+                        </p>
+                        <textarea
+                          readOnly
+                          value={agentNotes || "(no notes yet)"}
+                          className="w-full h-40 p-3 bg-secondary/50 border border-input rounded-lg text-xs font-mono text-foreground resize-y"
+                        />
+                        <div className="mt-2 flex items-center gap-2">
+                          {confirmClearNotes ? (
+                            <>
+                              <span className="text-xs text-muted-foreground">Delete all agent notes? This can't be undone.</span>
+                              <button onClick={clearAgentNotes} disabled={notesBusy} className="text-sm font-medium px-3 py-1.5 rounded-md bg-red-600 text-white disabled:opacity-50">
+                                Delete
+                              </button>
+                              <button onClick={() => setConfirmClearNotes(false)} className="text-sm font-medium px-3 py-1.5 rounded-md bg-secondary">
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              onClick={() => setConfirmClearNotes(true)}
+                              disabled={!agentNotes}
+                              className="text-sm font-medium transition-colors px-4 py-2 bg-secondary rounded-md hover:bg-secondary/80 flex items-center gap-2 w-fit disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              <Trash2 className="w-4 h-4" /> Clear Notes
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <div className="pt-4 border-t border-border">
                         <h4 className="font-medium text-sm">Application Logs</h4>
                         <p className="text-xs text-muted-foreground mt-1 mb-3">Open the folder containing the log file. Useful for diagnosing model or connection errors.</p>
                         <button onClick={async () => {
@@ -1620,6 +1634,11 @@ export default function App() {
       {/* Chat Area */}
       <main className="flex-1 overflow-y-auto p-4 pb-24 scroll-smooth">
         <div className="max-w-3xl mx-auto space-y-6">
+          {storageError && (
+            <div role="alert" className="rounded-md border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm text-red-600 dark:text-red-400">
+              {storageError}
+            </div>
+          )}
           {messages.length === 0 && (
             <div className="flex flex-col items-center justify-center min-h-[60vh] text-center py-10">
               <div className="space-y-4 flex flex-col items-center">
@@ -1646,10 +1665,6 @@ export default function App() {
             </div>
           )}
           {messages.map((msg, i) => {
-            const markdownImages = msg.role === "bot" ? extractMarkdownImageReferences(msg.content) : [];
-            const workspaceImages = msg.role === "bot"
-              ? extractImageReferences(msg.content).filter((path) => !markdownImages.includes(path))
-              : [];
             return (
             <div
               key={i}
@@ -1670,68 +1685,12 @@ export default function App() {
                 }`}
               >
                 {msg.role === "bot" ? (
-                  <ReactMarkdown 
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      table: ({ node, ...props }) => (
-                        <div className="my-6 w-full overflow-hidden rounded-xl border border-border shadow-sm bg-card">
-                          <table className="w-full !m-0 border-0" {...props} />
-                        </div>
-                      ),
-                      thead: ({ node, ...props }) => (
-                        <thead className="bg-muted" {...props} />
-                      ),
-                      th: ({ node, ...props }) => (
-                        <th className="text-left py-3 px-4 text-xs font-semibold uppercase tracking-wider text-foreground/70 border-b border-border" {...props} />
-                      ),
-                      td: ({ node, ...props }) => (
-                        <td className="py-3 px-4 text-sm text-foreground border-b border-border/40 align-middle" {...props} />
-                      ),
-                      img: ({ src, alt }) => {
-                        if (typeof src !== "string" || !src) return null;
-                        const normalized = normalizeImageReference(src);
-                        if (/^https?:\/\//i.test(normalized) || normalized.startsWith("data:")) {
-                          return (
-                            <img
-                              src={normalized}
-                              alt={typeof alt === "string" ? alt : ""}
-                              className="my-3 max-w-full rounded-lg border border-border"
-                            />
-                          );
-                        }
-                        return (
-                          <WorkspaceImage
-                            path={normalized}
-                            alt={typeof alt === "string" ? alt : undefined}
-                            caption={false}
-                          />
-                        );
-                      },
-                      code: ({ node, children, className, ...props }) => {
-                        // Block code (inside <pre>)
-                        if (className) {
-                          return <code className={className} {...props}>{children}</code>;
-                        }
-                        // Inline code — render without prose backtick pseudo-elements
-                        return (
-                          <code className="not-prose bg-muted/80 text-foreground px-1.5 py-0.5 rounded text-[0.85em] font-mono" {...props}>
-                            {children}
-                          </code>
-                        );
-                      },
-                    }}
-                  >
-                    {sanitizeForMarkdown(msg.content)}
-                  </ReactMarkdown>
+                  <BotMessageBody
+                    content={msg.content}
+                    streaming={isProcessing && i === messages.length - 1}
+                  />
                 ) : (
                   msg.content
-                )}
-                {msg.role === "bot" && workspaceImages.length > 0 && (
-                  <div className="not-prose mt-4 flex flex-col gap-3">
-                    {workspaceImages.map((path) => (
-                      <WorkspaceImage key={path} path={path} />
-                    ))}
-                  </div>
                 )}
                 {msg.role === "bot" && (
                   <div className="mt-3 pt-3 border-t border-border/50 text-xs text-muted-foreground">
