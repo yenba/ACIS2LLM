@@ -232,3 +232,40 @@ export function formatBytes(bytes: number): string {
   }
   return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
 }
+
+export type ConversationGroups = { today: Conversation[]; week: Conversation[]; older: Conversation[] };
+
+/** Conversations sorted newest first into today, the 7 days before, and older. */
+export function groupConversations(conversations: Conversation[], now = new Date()): ConversationGroups {
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const weekAgoStart = todayStart - 7 * 24 * 60 * 60 * 1000;
+  const groups: ConversationGroups = { today: [], week: [], older: [] };
+  for (const c of conversations) {
+    if (c.updatedAt >= todayStart) groups.today.push(c);
+    else if (c.updatedAt >= weekAgoStart) groups.week.push(c);
+    else groups.older.push(c);
+  }
+  const newestFirst = (a: Conversation, b: Conversation) => b.updatedAt - a.updatedAt;
+  groups.today.sort(newestFirst);
+  groups.week.sort(newestFirst);
+  groups.older.sort(newestFirst);
+  return groups;
+}
+
+/** A conversation's time for the sidebar: "Jun 3, 4:05 PM", or "2 hours ago" when relative. */
+export function formatConversationDate(dateMs: number, relative: boolean, nowMs = Date.now()): string {
+  if (!relative) {
+    return new Date(dateMs).toLocaleDateString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  }
+  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  const diff = dateMs - nowMs;
+  const diffDays = Math.round(diff / (1000 * 60 * 60 * 24));
+  if (diffDays === 0) {
+    const diffHours = Math.round(diff / (1000 * 60 * 60));
+    if (diffHours === 0) {
+      return rtf.format(Math.round(diff / (1000 * 60)), 'minute');
+    }
+    return rtf.format(diffHours, 'hour');
+  }
+  return rtf.format(diffDays, 'day');
+}

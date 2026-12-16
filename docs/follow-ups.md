@@ -14,11 +14,6 @@ Open issues that need a human decision, external evidence, or a larger design ch
   so a chart written during the run is there. A message still shows
   whatever file is at its path today. Storing a copy or the file's modification
   time per message needs a storage design for conversation history.
-- **IMP-04, split `App.tsx`.** Message rendering moved to `BotMessage.tsx`.
-  The rest (preferences, conversation store, prompt templates) is still one
-  component.
-- **`omp` names.** Tauri commands (`ask_omp`, `stop_omp`) and log text still say
-  `omp`. Renaming touches the Rust/TS interface and has no user-visible effect.
 - **Skill requirements after release.** `skills/acis-weather/requirements.txt`
   pins acis2llm 0.3.0, the newest version on PyPI. After 0.4.0 is published,
   run `scripts/lock-skill-requirements.sh` and commit the result.

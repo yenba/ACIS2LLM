@@ -43,3 +43,47 @@ export const US_CITIES = [
   "Asheville, NC", "Wilmington, NC", "Boulder, CO", "Palm Bay, FL", "Lakeland, FL",
   "Camarillo, CA", "Fort Myers, FL", "Waynesville, NC", "Hilo, HI", "Fairbanks, AK",
 ];
+
+const STATE_MAP: Record<string, string> = {
+  'alabama': 'AL', 'alaska': 'AK', 'arizona': 'AZ', 'arkansas': 'AR', 'california': 'CA',
+  'colorado': 'CO', 'connecticut': 'CT', 'delaware': 'DE', 'florida': 'FL', 'georgia': 'GA',
+  'hawaii': 'HI', 'idaho': 'ID', 'illinois': 'IL', 'indiana': 'IN', 'iowa': 'IA',
+  'kansas': 'KS', 'kentucky': 'KY', 'louisiana': 'LA', 'maine': 'ME', 'maryland': 'MD',
+  'massachusetts': 'MA', 'michigan': 'MI', 'minnesota': 'MN', 'mississippi': 'MS', 'missouri': 'MO',
+  'montana': 'MT', 'nebraska': 'NE', 'nevada': 'NV', 'new hampshire': 'NH', 'new jersey': 'NJ',
+  'new mexico': 'NM', 'new york': 'NY', 'north carolina': 'NC', 'north dakota': 'ND', 'ohio': 'OH',
+  'oklahoma': 'OK', 'oregon': 'OR', 'pennsylvania': 'PA', 'rhode island': 'RI', 'south carolina': 'SC',
+  'south dakota': 'SD', 'tennessee': 'TN', 'texas': 'TX', 'utah': 'UT', 'vermont': 'VT',
+  'virginia': 'VA', 'washington': 'WA', 'west virginia': 'WV', 'wisconsin': 'WI', 'wyoming': 'WY',
+  'district of columbia': 'DC',
+};
+
+/** "denver colorado" -> "Denver, CO". Unknown states are kept as typed. */
+export function formatCityName(raw: string): string {
+  // Split on comma or last space to find city vs state
+  let city: string, state: string;
+  if (raw.includes(',')) {
+    const parts = raw.split(',').map(s => s.trim());
+    city = parts[0];
+    state = parts.slice(1).join(',').trim();
+  } else {
+    // Try to detect state as last word(s)
+    const words = raw.trim().split(/\s+/);
+    // Check if last 2 words form a state name
+    if (words.length >= 3 && STATE_MAP[(words.slice(-2).join(' ')).toLowerCase()]) {
+      state = words.slice(-2).join(' ');
+      city = words.slice(0, -2).join(' ');
+    } else if (words.length >= 2) {
+      state = words[words.length - 1];
+      city = words.slice(0, -1).join(' ');
+    } else {
+      return raw.trim().split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+    }
+  }
+  // Title-case the city
+  const titleCity = city.trim().split(/\s+/).map(w => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()).join(' ');
+  // Resolve state: full name -> abbreviation, or uppercase if already short
+  const stateLower = state.toLowerCase().trim();
+  const stateAbbr = STATE_MAP[stateLower] || (state.trim().length === 2 ? state.trim().toUpperCase() : state.trim());
+  return `${titleCity}, ${stateAbbr}`;
+}

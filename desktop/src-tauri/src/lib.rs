@@ -19,7 +19,7 @@ use title::sanitize_title;
 
 struct AppState {
     // Arc so the streaming thread can reclaim the child to read its exit status,
-    // while `stop_omp` can still stop the same process.
+    // while `stop_agent` can still stop the same process.
     active_process: Arc<ProcessSlot>,
 }
 
@@ -225,7 +225,7 @@ async fn run_sidecar_call(
 
 /// Map raw sidecar stderr into a short, user-friendly message.
 /// The full stderr is always written to the log; this is only what we show in the UI.
-fn classify_omp_error(stderr: &str) -> String {
+fn classify_agent_error(stderr: &str) -> String {
     let s = stderr.to_lowercase();
     if s.contains("no api key") {
         "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
@@ -304,14 +304,14 @@ fn build_prompt(history: &[Message], message: &str) -> String {
 }
 
 #[tauri::command]
-async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String, message: String, model: String, system_prompt: String, history: Vec<Message>) -> Result<(), String> {
+async fn ask_agent(app: AppHandle, state: State<'_, AppState>, request_id: String, message: String, model: String, system_prompt: String, history: Vec<Message>) -> Result<(), String> {
     validate_model(&model)?;
     let (prog, mut args) = resolve_sidecar();
 
     let prompt = build_prompt(&history, &message);
     // Log sizes only: messages can hold street addresses.
     log::info!(
-        "ask_omp: model={} history={} msg_chars={}",
+        "ask_agent: model={} history={} msg_chars={}",
         model,
         history.len(),
         message.chars().count()
@@ -327,7 +327,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
         .spawn()
         .map_err(|e| {
             let msg = format!("Failed to start the model helper: {}", e);
-            log::error!("ask_omp: {}", msg);
+            log::error!("ask_agent: {}", msg);
             msg
         })?;
 
@@ -377,7 +377,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
                     } else {
                         intent.to_string()
                     };
-                    let _ = app.emit("omp-status", serde_json::json!({
+                    let _ = app.emit("agent-status", serde_json::json!({
                         "requestId": &request_id,
                         "text": status,
                     }));
@@ -404,7 +404,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
                                 got_output = true;
                                 // Emit line-by-line to match existing frontend expectations
                                 for line in text.lines() {
-                                    let _ = app.emit("omp-output", serde_json::json!({
+                                    let _ = app.emit("agent-output", serde_json::json!({
                                         "requestId": &request_id,
                                         "text": format!("{}\n", line),
                                     }));
@@ -420,7 +420,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
 
         let stderr_output = stderr_handle.join().unwrap_or_default();
 
-        // Reclaim the child to read its exit status. If it's already gone, `stop_omp`
+        // Reclaim the child to read its exit status. If it's already gone, `stop_agent`
         // cancelled it — that's not an error.
         let child_opt = proc.take(&request_id);
         match child_opt {
@@ -431,34 +431,34 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
 
                 if !success || (!got_output && !stderr_output.trim().is_empty()) {
                     log::error!(
-                        "ask_omp: sidecar exited with {:?}. stderr: {}",
+                        "ask_agent: sidecar exited with {:?}. stderr: {}",
                         code,
                         stderr_output.trim()
                     );
                     if !got_output {
-                        let friendly = classify_omp_error(&stderr_output);
-                        let _ = app.emit("omp-output", serde_json::json!({
+                        let friendly = classify_agent_error(&stderr_output);
+                        let _ = app.emit("agent-output", serde_json::json!({
                             "requestId": &request_id,
                             "text": format!("⚠️ {}", friendly),
                         }));
                     }
                 } else if !got_output {
                     // A run can end on a tool call with no closing text.
-                    log::warn!("ask_omp: completed with no answer text");
-                    let _ = app.emit("omp-output", serde_json::json!({
+                    log::warn!("ask_agent: completed with no answer text");
+                    let _ = app.emit("agent-output", serde_json::json!({
                         "requestId": &request_id,
                         "text": "⚠️ The model returned no answer. Try again, or pick a different model.",
                     }));
                 } else {
-                    log::info!("ask_omp: completed successfully (exit 0)");
+                    log::info!("ask_agent: completed successfully (exit 0)");
                 }
             }
             None => {
-                log::info!("ask_omp: process was cancelled by stop_omp");
+                log::info!("ask_agent: process was cancelled by stop_agent");
             }
         }
 
-        let _ = app.emit("omp-done", serde_json::json!({ "requestId": &request_id }));
+        let _ = app.emit("agent-done", serde_json::json!({ "requestId": &request_id }));
     });
 
     Ok(())
@@ -488,7 +488,7 @@ async fn generate_title(app: AppHandle, message: String, model: String) -> Resul
 }
 
 #[tauri::command]
-async fn stop_omp(state: State<'_, AppState>) -> Result<(), String> {
+async fn stop_agent(state: State<'_, AppState>) -> Result<(), String> {
     state.active_process.stop();
     Ok(())
 }
@@ -609,9 +609,9 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             get_models,
-            ask_omp,
+            ask_agent,
             generate_title,
-            stop_omp,
+            stop_agent,
             open_log_folder,
             get_agent_notes,
             clear_agent_notes,
@@ -630,14 +630,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_prompt, classify_omp_error, is_app_url, sanitize_title, validate_model, Message};
+    use super::{build_prompt, classify_agent_error, is_app_url, sanitize_title, validate_model, Message};
 
     #[test]
     fn classifies_missing_api_key() {
-        // The exact string omp emits when a model resolves to a provider with no key.
+        // The exact string the agent emits when a model resolves to a provider with no key.
         let stderr = "error: No API key found for xiaomi.\n\nUse /login, set an API key...";
         assert_eq!(
-            classify_omp_error(stderr),
+            classify_agent_error(stderr),
             "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
         );
     }
@@ -645,11 +645,11 @@ mod tests {
     #[test]
     fn classifies_model_not_found() {
         assert_eq!(
-            classify_omp_error("Error: model not found: bogus/model"),
+            classify_agent_error("Error: model not found: bogus/model"),
             "That model isn't available. Try selecting a different one."
         );
         assert_eq!(
-            classify_omp_error("unknown model 'foo'"),
+            classify_agent_error("unknown model 'foo'"),
             "That model isn't available. Try selecting a different one."
         );
     }
@@ -657,11 +657,11 @@ mod tests {
     #[test]
     fn classifies_network_errors() {
         assert_eq!(
-            classify_omp_error("fetch failed: ECONNREFUSED"),
+            classify_agent_error("fetch failed: ECONNREFUSED"),
             "Network error reaching the model provider. Check your connection and retry."
         );
         assert_eq!(
-            classify_omp_error("request timed out"),
+            classify_agent_error("request timed out"),
             "Network error reaching the model provider. Check your connection and retry."
         );
     }
@@ -670,13 +670,13 @@ mod tests {
     fn generic_not_found_is_not_a_missing_model() {
         for stderr in ["bash: uv: command not found", "file not found", "HTTP 404 Not Found"] {
             assert_eq!(
-                classify_omp_error(stderr),
+                classify_agent_error(stderr),
                 "The model call failed. See the log for details.",
                 "{stderr}"
             );
         }
         assert_eq!(
-            classify_omp_error("Error: no model selected (--model is required)"),
+            classify_agent_error("Error: no model selected (--model is required)"),
             "No model selected. Pick a model first."
         );
     }
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn falls_back_for_unknown_errors() {
         assert_eq!(
-            classify_omp_error("some totally unexpected panic"),
+            classify_agent_error("some totally unexpected panic"),
             "The model call failed. See the log for details."
         );
     }
@@ -733,7 +733,7 @@ mod tests {
         // "No API key" also contains no "not found"; ensure ordering is sane even if both appear.
         let stderr = "No API key found for provider; model not found either";
         assert_eq!(
-            classify_omp_error(stderr),
+            classify_agent_error(stderr),
             "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
         );
     }
