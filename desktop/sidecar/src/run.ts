@@ -5,12 +5,14 @@ import { initEnv } from "./env";
 import { serializeEvent } from "./events";
 import { buildSession } from "./session";
 
-export async function runJson(prompt: string, model: string): Promise<void> {
+export async function runJson(prompt: string, model: string, systemPrompt?: string): Promise<void> {
   const env = initEnv();
   const session = await buildSession(model, {
     withTools: true,
     cwd: env.workspaceDir,
     agentDir: env.agentDir,
+    readRoots: [env.skillsDir],
+    systemPrompt,
     bash: { profilePath: env.profilePath, workspaceDir: env.workspaceDir, env: env.bashEnv },
   });
   try {

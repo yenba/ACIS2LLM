@@ -28,16 +28,15 @@ fn process_status(pid: u32) -> Option<String> {
 }
 
 fn assert_reaped(pid: u32) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Reaping happens on a background thread now (SIGTERM, grace, SIGKILL),
+    // so a short-lived zombie is expected; one that outlives the deadline is not.
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match process_status(pid) {
             None => return,
-            Some(stat) if stat.starts_with('Z') => {
-                panic!("child {pid} left as a zombie (ps stat {stat:?})");
-            }
-            Some(_) => {
+            Some(stat) => {
                 if Instant::now() >= deadline {
-                    panic!("child {pid} still running after kill");
+                    panic!("child {pid} not reaped after stop (ps stat {stat:?})");
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -76,6 +75,23 @@ fn stop_kills_and_reaps_active_child() {
     let slot = ProcessSlot::new();
     let child = spawn_sleep(5);
     let pid = child.id();
+    slot.install("req", child);
+    slot.stop();
+    assert_reaped(pid);
+}
+
+#[test]
+fn stop_kills_a_child_that_ignores_sigterm() {
+    let slot = ProcessSlot::new();
+    let child = Command::new("/bin/bash")
+        .args(["-c", "trap '' TERM; sleep 30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bash");
+    let pid = child.id();
+    // Give bash a moment to install the trap.
+    std::thread::sleep(Duration::from_millis(200));
     slot.install("req", child);
     slot.stop();
     assert_reaped(pid);

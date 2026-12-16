@@ -11,6 +11,7 @@ mod workspace_images;
 use tauri::{AppHandle, Emitter, Manager, State};
 use std::process::{Command, Stdio};
 use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::sync::Arc;
 use process::ProcessSlot;
 use title::sanitize_title;
@@ -30,7 +31,42 @@ fn spawn_stdin_writer(mut stdin: std::process::ChildStdin, data: String) {
     });
 }
 
-// Build an environment with expanded PATH so omp/bun work when launched from Applications
+/// Variables the sidecar may inherit from the app's own environment. Anything
+/// else (cloud credentials, tokens from a terminal launch) is left out: the
+/// model-run code shares this process tree.
+const PASSTHROUGH_VARS: &[&str] = &[
+    "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_NUMERIC", "LC_TIME",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "BUN_INSTALL", "ACIS_DEBUG_SESSIONS",
+];
+
+/// Model providers the app supports. Selectors for any other provider are
+/// refused, so a key the user never entered here is never used.
+const SUPPORTED_PROVIDERS: [&str; 5] = ["anthropic", "openai", "openrouter", "opencode-go", "local"];
+
+/// Most of the conversation history sent with each request, in characters.
+/// Older turns are dropped first.
+const MAX_HISTORY_CHARS: usize = 60_000;
+
+/// How long a non-streaming sidecar call (model list, title) may take.
+const SIDECAR_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn validate_model(model: &str) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("No model selected. Pick a model first.".to_string());
+    }
+    let provider = model.split('/').next().unwrap_or_default();
+    if !model.contains('/') || !SUPPORTED_PROVIDERS.contains(&provider) {
+        return Err(format!("Unsupported model provider: {}", provider));
+    }
+    Ok(())
+}
+
+// Build an environment with expanded PATH so bun/uv work when launched from Applications
 fn get_expanded_env() -> Vec<(String, String)> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     let current_path = std::env::var("PATH").unwrap_or_default();
@@ -46,13 +82,10 @@ fn get_expanded_env() -> Vec<(String, String)> {
 
     let new_path = extra_paths.join(":") + ":" + &current_path;
 
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
-    // Update or add PATH
-    if let Some(entry) = env.iter_mut().find(|(k, _)| k == "PATH") {
-        entry.1 = new_path;
-    } else {
-        env.push(("PATH".to_string(), new_path));
-    }
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| PASSTHROUGH_VARS.contains(&k.as_str()))
+        .collect();
+    env.push(("PATH".to_string(), new_path));
     // Ensure BUN_INSTALL is set
     if !env.iter().any(|(k, _)| k == "BUN_INSTALL") {
         env.push(("BUN_INSTALL".to_string(), format!("{}/.bun", home)));
@@ -76,9 +109,11 @@ fn resolve_sidecar() -> (String, Vec<String>) {
     }
 }
 
-/// Environment for the sidecar: expanded PATH (so bun/uv resolve in dev),
-/// workspace/data dirs, bundled resources, and API keys from the keychain.
-/// Keys must never be logged.
+/// Environment for the sidecar: an allow-listed base, expanded PATH (so
+/// bun/uv resolve in dev), workspace/data dirs and bundled resources.
+/// API keys are NOT here: they go over stdin (see `stdin_envelope`), because
+/// any process of the same user can read another process's launch
+/// environment, and the sidecar's descendants run model-written code.
 fn sidecar_env(app: &AppHandle) -> Vec<(String, String)> {
     let mut env = get_expanded_env();
 
@@ -103,32 +138,100 @@ fn sidecar_env(app: &AppHandle) -> Vec<(String, String)> {
         let skill = concat!(env!("CARGO_MANIFEST_DIR"), "/../../skills/acis-weather");
         env.push(("ACIS_SKILL_DIR".into(), skill.to_string()));
     }
-
-    // Ignore provider keys inherited from the shell/launcher; the Keychain is
-    // the single source of truth for keys configured in this app.
-    for var in [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENCODE_API_KEY",
-    ] {
-        env.retain(|(k, _)| k != var);
-    }
-    for (var, key) in crate::keys::collect_api_keys() {
-        env.push((var, key));
-    }
     env
 }
 
-/// Map raw omp stderr into a short, user-friendly message.
+/// JSON written to the sidecar's stdin for `--stdin-json`: the provider keys
+/// from the Keychain plus the prompt. Keys must never be logged.
+fn stdin_envelope(prompt: Option<&str>, system_prompt: Option<&str>) -> String {
+    let keys: serde_json::Map<String, serde_json::Value> = crate::keys::collect_api_keys()
+        .into_iter()
+        .map(|(var, key)| (var, serde_json::Value::String(key)))
+        .collect();
+    serde_json::json!({
+        "keys": keys,
+        "prompt": prompt,
+        "systemPrompt": system_prompt,
+    })
+    .to_string()
+}
+
+/// Run the sidecar to completion with a time limit, off the async runtime.
+/// Returns (success, stdout, stderr).
+async fn run_sidecar_call(
+    app: &AppHandle,
+    extra_args: Vec<String>,
+    stdin_data: String,
+    label: &'static str,
+) -> Result<(bool, Option<i32>, String, String), String> {
+    let (prog, mut args) = resolve_sidecar();
+    args.extend(extra_args);
+    let env = sidecar_env(app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut child = Command::new(&prog)
+            .args(&args)
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                let msg = format!("Failed to start the model helper: {}", e);
+                log::error!("{}: {}", label, msg);
+                msg
+            })?;
+        let stdin_pipe = child.stdin.take().ok_or("Failed to capture stdin")?;
+        let stdout_pipe = child.stdout.take().ok_or("Failed to capture stdout")?;
+        let stderr_pipe = child.stderr.take().ok_or("Failed to capture stderr")?;
+        spawn_stdin_writer(stdin_pipe, stdin_data);
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = BufReader::new(stdout_pipe).read_to_string(&mut buf);
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = BufReader::new(stderr_pipe).read_to_string(&mut buf);
+            buf
+        });
+        let deadline = std::time::Instant::now() + SIDECAR_CALL_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        process::terminate_and_reap(child);
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        log::error!("{}: timed out", label);
+                        return Err(format!("{} timed out", label));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    process::terminate_and_reap(child);
+                    return Err(format!("Failed to wait for {}: {}", label, e));
+                }
+            }
+        };
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        Ok((status.success(), status.code(), stdout, stderr))
+    })
+    .await
+    .map_err(|e| format!("{} failed: {}", label, e))?
+}
+
+/// Map raw sidecar stderr into a short, user-friendly message.
 /// The full stderr is always written to the log; this is only what we show in the UI.
 fn classify_omp_error(stderr: &str) -> String {
     let s = stderr.to_lowercase();
     if s.contains("no api key") {
         "Missing API key for this model's provider. Add it in Settings → API Keys, then try again."
             .to_string()
-    } else if s.contains("model not found") || s.contains("unknown model") || s.contains("not found")
-    {
+    } else if s.contains("no model selected") {
+        "No model selected. Pick a model first.".to_string()
+    } else if s.contains("model not found") || s.contains("unknown model") {
         "That model isn't available. Try selecting a different one.".to_string()
     } else if s.contains("network")
         || s.contains("timeout")
@@ -146,28 +249,17 @@ fn classify_omp_error(stderr: &str) -> String {
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
 async fn get_models(app: AppHandle) -> Result<String, String> {
-    let (prog, mut args) = resolve_sidecar();
-    args.push("--list-models".into());
-    log::info!("get_models: running `{} {:?}`", prog, args);
-    let output = Command::new(&prog)
-        .args(&args)
-        .envs(sidecar_env(&app))
-        .output()
-        .map_err(|e| {
-            let msg = format!("Failed to execute omp: {}", e);
-            log::error!("get_models: {}", msg);
-            msg
-        })?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let (success, code, stdout, stderr) = run_sidecar_call(
+        &app,
+        vec!["--list-models".into(), "--stdin-json".into()],
+        stdin_envelope(None, None),
+        "get_models",
+    )
+    .await?;
+    if success {
+        Ok(stdout)
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        log::error!(
-            "get_models failed (exit {:?}): {}",
-            output.status.code(),
-            stderr.trim()
-        );
+        log::error!("get_models failed (exit {:?}): {}", code, stderr.trim());
         Err(stderr)
     }
 }
@@ -178,35 +270,53 @@ pub struct Message {
     content: String,
 }
 
+/// Flatten the recent history and the new message into one prompt. Error
+/// placeholders the UI stored as bot messages are left out, and the oldest
+/// turns are dropped once the history passes MAX_HISTORY_CHARS.
+fn build_prompt(history: &[Message], message: &str) -> String {
+    let mut turns: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for msg in history.iter().rev() {
+        if msg.role != "user" && msg.content.trim_start().starts_with("⚠️") {
+            continue;
+        }
+        let role_name = if msg.role == "user" { "User" } else { "Assistant" };
+        let turn = format!("{}: {}\n\n", role_name, msg.content);
+        if used + turn.len() > MAX_HISTORY_CHARS {
+            break;
+        }
+        used += turn.len();
+        turns.push(turn);
+    }
+    turns.reverse();
+
+    let mut prompt = String::new();
+    if !turns.is_empty() {
+        prompt.push_str("Here is the conversation history so far:\n\n");
+        for turn in turns {
+            prompt.push_str(&turn);
+        }
+        prompt.push_str("Now, reply to the user's new message:\n\n");
+    }
+    prompt.push_str(message);
+    prompt
+}
+
 #[tauri::command]
 async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String, message: String, model: String, system_prompt: String, history: Vec<Message>) -> Result<(), String> {
+    validate_model(&model)?;
     let (prog, mut args) = resolve_sidecar();
 
-    let mut full_prompt = String::new();
-    if !system_prompt.trim().is_empty() {
-        full_prompt.push_str(&format!("System Instructions:\n{}\n\n", system_prompt.trim()));
-    }
-
-    if !history.is_empty() {
-        full_prompt.push_str("Here is the conversation history so far:\n\n");
-        for msg in &history {
-            let role_name = if msg.role == "user" { "User" } else { "Assistant" };
-            full_prompt.push_str(&format!("{}: {}\n\n", role_name, msg.content));
-        }
-        full_prompt.push_str("Now, reply to the user's new message:\n\n");
-    }
-    full_prompt.push_str(&message);
-
-    let preview: String = message.chars().take(80).collect();
+    let prompt = build_prompt(&history, &message);
+    // Log sizes only: messages can hold street addresses.
     log::info!(
-        "ask_omp: model={} history={} msg=\"{}{}\"",
+        "ask_omp: model={} history={} msg_chars={}",
         model,
         history.len(),
-        preview,
-        if message.chars().count() > 80 { "…" } else { "" }
+        message.chars().count()
     );
 
-    args.extend(["--prompt-stdin", "--model", &model, "--mode", "json"].map(String::from));
+    args.extend(["--stdin-json", "--model", &model, "--mode", "json"].map(String::from));
     let mut child = Command::new(&prog)
         .args(&args)
         .stdin(Stdio::piped())
@@ -215,7 +325,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
         .envs(sidecar_env(&app))
         .spawn()
         .map_err(|e| {
-            let msg = format!("Failed to spawn omp: {}", e);
+            let msg = format!("Failed to start the model helper: {}", e);
             log::error!("ask_omp: {}", msg);
             msg
         })?;
@@ -226,7 +336,11 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
 
     let proc = state.active_process.clone();
     proc.install(&request_id, child);
-    spawn_stdin_writer(stdin, full_prompt);
+    let system_prompt = system_prompt.trim();
+    spawn_stdin_writer(
+        stdin,
+        stdin_envelope(Some(&prompt), (!system_prompt.is_empty()).then_some(system_prompt)),
+    );
 
     // Collect stderr on its own thread so an errored model doesn't hang silently.
     let stderr_handle = std::thread::spawn(move || {
@@ -316,7 +430,7 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
 
                 if !success || (!got_output && !stderr_output.trim().is_empty()) {
                     log::error!(
-                        "ask_omp: omp exited with {:?}. stderr: {}",
+                        "ask_omp: sidecar exited with {:?}. stderr: {}",
                         code,
                         stderr_output.trim()
                     );
@@ -327,6 +441,13 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
                             "text": format!("⚠️ {}", friendly),
                         }));
                     }
+                } else if !got_output {
+                    // A run can end on a tool call with no closing text.
+                    log::warn!("ask_omp: completed with no answer text");
+                    let _ = app.emit("omp-output", serde_json::json!({
+                        "requestId": &request_id,
+                        "text": "⚠️ The model returned no answer. Try again, or pick a different model.",
+                    }));
                 } else {
                     log::info!("ask_omp: completed successfully (exit 0)");
                 }
@@ -344,73 +465,23 @@ async fn ask_omp(app: AppHandle, state: State<'_, AppState>, request_id: String,
 
 #[tauri::command]
 async fn generate_title(app: AppHandle, message: String, model: String) -> Result<String, String> {
-    let (prog, mut args) = resolve_sidecar();
+    validate_model(&model)?;
     let prompt = format!(
         "Generate a concise title for a weather-data conversation that begins with the user message below. Return only the title, with no quotes, markdown, or trailing punctuation, in the exact format 'Location, ST - Topic'. Use the US city and state when the message mentions or implies one; otherwise use a short location label. Keep the topic to 2-6 words in Title Case. Examples: 'Denver, CO - Winter Snowfall Probability', 'Miami, FL - Historical Hurricane Records'. If the message is a greeting or unrelated to weather, use a short title in Title Case. Message: {}",
         message
     );
-    args.extend(["--prompt-stdin".into(), "--model".into(), model]);
+    let (success, code, stdout, stderr) = run_sidecar_call(
+        &app,
+        vec!["--stdin-json".into(), "--model".into(), model],
+        stdin_envelope(Some(&prompt), None),
+        "title generation",
+    )
+    .await?;
 
-    let mut child = Command::new(&prog)
-        .args(&args)
-        .envs(sidecar_env(&app))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            let msg = format!("Failed to execute omp: {}", e);
-            log::error!("generate_title: {}", msg);
-            msg
-        })?;
-    let stdin_pipe = child.stdin.take().ok_or("Failed to capture stdin")?;
-    let stdout_pipe = child.stdout.take().ok_or("Failed to capture stdout")?;
-    let stderr_pipe = child.stderr.take().ok_or("Failed to capture stderr")?;
-    spawn_stdin_writer(stdin_pipe, prompt);
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let mut reader = BufReader::new(stdout_pipe);
-        let _ = reader.read_to_string(&mut buf);
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let mut reader = BufReader::new(stderr_pipe);
-        let _ = reader.read_to_string(&mut buf);
-        buf
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err("title generation timed out".to_string());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed to wait for title generator: {}", e));
-            }
-        }
-    };
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-
-    if status.success() {
+    if success {
         sanitize_title(&stdout).ok_or_else(|| "model returned an empty title".to_string())
     } else {
-        log::error!(
-            "generate_title failed (exit {:?}): {}",
-            status.code(),
-            stderr.trim()
-        );
+        log::error!("generate_title failed (exit {:?}): {}", code, stderr.trim());
         Err(stderr)
     }
 }
@@ -419,6 +490,61 @@ async fn generate_title(app: AppHandle, message: String, model: String) -> Resul
 async fn stop_omp(state: State<'_, AppState>) -> Result<(), String> {
     state.active_process.stop();
     Ok(())
+}
+
+/// The agent keeps notes in AGENTS.md in its workspace. The sidecar shows them
+/// to the model as untrusted hints; these commands let the user see and clear them.
+const NOTES_FILE: &str = "AGENTS.md";
+const MAX_NOTES_READ: u64 = 512 * 1024;
+
+fn notes_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Could not resolve app data dir: {}", e))?;
+    Ok(data_dir.join("workspace").join(NOTES_FILE))
+}
+
+#[tauri::command]
+async fn get_agent_notes(app: AppHandle) -> Result<String, String> {
+    let path = notes_path(&app)?;
+    match std::fs::File::open(&path) {
+        Ok(file) => {
+            let mut buf = String::new();
+            file.take(MAX_NOTES_READ)
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("Could not read notes: {}", e))?;
+            Ok(buf)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("Could not read notes: {}", e)),
+    }
+}
+
+#[tauri::command]
+async fn clear_agent_notes(app: AppHandle) -> Result<(), String> {
+    let path = notes_path(&app)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            log::info!("clear_agent_notes: removed agent notes");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not clear notes: {}", e)),
+    }
+}
+
+/// Pages the app's own webview may show. Anything else (a link in model
+/// output, a redirect) must not replace the chat UI.
+fn is_app_url(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" | "data" | "blob" => true,
+        "http" | "https" => match url.host_str() {
+            Some("localhost") => cfg!(debug_assertions),
+            host => matches!(host, Some("tauri.localhost" | "ipc.localhost" | "asset.localhost")),
+        },
+        _ => false,
+    }
 }
 
 /// Reveal the app's log directory in the system file manager.
@@ -464,12 +590,30 @@ pub fn run() {
             active_process: Arc::new(ProcessSlot::new()),
         })
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
+                .on_navigation(|webview, url| {
+                    if is_app_url(url) {
+                        return true;
+                    }
+                    // Open web links in the user's browser instead of the app window.
+                    if matches!(url.scheme(), "http" | "https") {
+                        use tauri_plugin_opener::OpenerExt;
+                        let _ = webview.app_handle().opener().open_url(url.as_str(), None::<&str>);
+                    }
+                    log::warn!("blocked navigation away from the app ({})", url.scheme());
+                    false
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             get_models,
             ask_omp,
             generate_title,
             stop_omp,
             open_log_folder,
+            get_agent_notes,
+            clear_agent_notes,
             keys::set_api_key,
             keys::delete_api_key,
             keys::get_api_key_status,
@@ -483,7 +627,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_omp_error, sanitize_title};
+    use super::{build_prompt, classify_omp_error, is_app_url, sanitize_title, validate_model, Message};
 
     #[test]
     fn classifies_missing_api_key() {
@@ -517,6 +661,60 @@ mod tests {
             classify_omp_error("request timed out"),
             "Network error reaching the model provider. Check your connection and retry."
         );
+    }
+
+    #[test]
+    fn generic_not_found_is_not_a_missing_model() {
+        for stderr in ["bash: uv: command not found", "file not found", "HTTP 404 Not Found"] {
+            assert_eq!(
+                classify_omp_error(stderr),
+                "The model call failed. See the log for details.",
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            classify_omp_error("Error: no model selected (--model is required)"),
+            "No model selected. Pick a model first."
+        );
+    }
+
+    #[test]
+    fn validates_model_selectors() {
+        assert!(validate_model("anthropic/claude-sonnet-5").is_ok());
+        assert!(validate_model("openrouter/anthropic/claude-haiku-4.5").is_ok());
+        assert!(validate_model("local/qwen").is_ok());
+        assert!(validate_model("").is_err());
+        assert!(validate_model("   ").is_err());
+        assert!(validate_model("google/gemini").is_err());
+        assert!(validate_model("anthropic").is_err());
+    }
+
+    #[test]
+    fn prompt_skips_error_placeholders_and_trims_old_turns() {
+        let msg = |role: &str, content: &str| Message { role: role.into(), content: content.into() };
+        let history = vec![
+            msg("user", &"old ".repeat(20_000)),
+            msg("bot", "fine answer"),
+            msg("user", "second"),
+            msg("bot", "⚠️ The model call failed. See the log for details."),
+        ];
+        let prompt = build_prompt(&history, "new question");
+        assert!(prompt.ends_with("new question"));
+        assert!(prompt.contains("User: second"));
+        assert!(prompt.contains("Assistant: fine answer"));
+        assert!(!prompt.contains("⚠️"));
+        assert!(!prompt.contains("old old"));
+        assert_eq!(build_prompt(&[], "hi"), "hi");
+    }
+
+    #[test]
+    fn only_app_urls_may_load_in_the_window() {
+        let ok = |u: &str| is_app_url(&tauri::Url::parse(u).unwrap());
+        assert!(ok("tauri://localhost/index.html"));
+        assert!(ok("http://tauri.localhost/"));
+        assert!(!ok("https://example.com/login"));
+        assert!(!ok("file:///etc/passwd"));
+        assert!(!ok("javascript:alert(1)"));
     }
 
     #[test]
