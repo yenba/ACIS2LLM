@@ -13,6 +13,9 @@ For raw daily fetches and per-period statistics (mean/sum/percentile/etc.), use
 the agent-facing playbook.
 """
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _version
+
 from acis2llm.composites import (
     VARIABLE_COLUMN_MAP,
     calendar_date_records,
@@ -28,7 +31,10 @@ from acis2llm.geocoding import (
 )
 from acis2llm.multi_station import fetch_stations
 
-__version__ = "0.3.1"
+try:
+    __version__ = _version("acis2llm")
+except PackageNotFoundError:  # running from a source tree without installing
+    __version__ = "0+unknown"
 
 __all__ = [
     "VARIABLE_COLUMN_MAP",

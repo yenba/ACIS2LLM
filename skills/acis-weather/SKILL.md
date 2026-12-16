@@ -2,9 +2,9 @@
 name: acis-weather
 description: Query NOAA RCC ACIS historical weather and climate observations for US stations. Use when the user asks about historical temperature, precipitation, snow, degree days, climate normals, departures from normal, station records, or threshold/percentile statistics for any US location identified by city, ZIP code, or airport/station code (e.g. KNYC, KLAX, KORD). Resolves city or ZIP names to the best ACIS station, supports multi-station aggregation and backfilled long records, and provides seasonal/monthly composites and 25+ statistical analyses built on top of the xmACIS2Py library and the rcc-acis.org API. No API key required. Do not use for forecasts (this is observational data only) or for non-US locations.
 license: MIT
-compatibility: Requires Python 3.10+, `uv` (https://docs.astral.sh/uv/), and network access to data.rcc-acis.org, geocoding.geo.census.gov, and api.zippopotam.us.
+compatibility: Requires Python 3.11+, `uv` (https://docs.astral.sh/uv/), and network access to data.rcc-acis.org, geocoding.geo.census.gov, and api.zippopotam.us.
 metadata:
-  version: "0.3.1"
+  version: "0.4.0"
   upstream: https://github.com/edrewitz/xmACIS2Py
 ---
 
@@ -31,11 +31,14 @@ data (ACIS is daily-resolution), or radar/satellite imagery.
 
 ## Setup
 
+If `$ACIS_REQUIREMENTS` is set (the ACIS Chat app sets it), run scripts with
+the pinned, hash-checked package list:
+
 ```bash
-uv pip install xmacis2py acis2llm
+uv run --with-requirements "$ACIS_REQUIREMENTS" python script.py
 ```
 
-Or, for a one-off script:
+Otherwise:
 
 ```bash
 uv run --with xmacis2py --with acis2llm python script.py
@@ -81,6 +84,7 @@ These are the failure modes real agents have hit. Every line below is a pattern 
 | `df[df['Month'] == 6 & df['Day'] == 9]` | `df[(df['Month'] == 6) & (df['Day'] == 9)]`. Always wrap each condition in parentheses when using `&`/`|` in DataFrame filters — `&` binds tighter than `==` in Python, so without parens the expression evaluates `6 & df['Day']` first, raising `ValueError: The truth value of a Series is ambiguous`. |
 | `get_single_station_climate_normals(station, interval="monthly")` returned fewer than 12 months | Pass explicit `start_date`/`end_date` covering at least one full year: `start_date="2020-01-01", end_date="2020-12-31"`. The default `end_date` is yesterday and may clip results if `start_date` is not also set to span a full year. For custom climatologies (e.g. a 50-year window) or calendar-date normals, use `xmacis2py.analysis.calculate_daily_normals(station, df=df)` instead — it computes normals from a DataFrame without upstream smoothing. |
 | `fetch_stations(stations="KNYC,KBOS")` or `fetch_stations(station_list=["KNYC"])` | `fetch_stations("KNYC,KBOS", start_date="2024-01-01", end_date="2024-01-31")`. The first argument is a positional **`spec`** string — not a keyword argument named `stations` or `station_list`. Extra kwargs (`start_date`, `end_date`) are forwarded to the underlying xmACIS2Py call. |
+| `acis2llm.seasonal_summary("KNYC,KBOS", ...)` (any composite with a comma list) | Call the composite once per station. Composites take one station or a `+` backfill spec only; a comma list raises `ValueError`, since rows from different places would be added together. |
 | `fetch_stations("ALL")` for a region-wide query | Pass explicit station IDs, such as `fetch_stations("KNYC,KBOS")`. xmACIS2Py 2.5.1 does not support an `"ALL"` sentinel. |
 | `normals_df["Average Temperature Normal"]` or `normals_df["Max Temperature Normal"]` | `normals_df["Average Temperature"]`, `normals_df["Max Temperature"]`, `normals_df["Min Temperature"]`, `normals_df["Precipitation"]`. The `get_single_station_climate_normals()` DataFrame uses the **same full English column names** as observation DataFrames — there is no " Normal" suffix. |
 

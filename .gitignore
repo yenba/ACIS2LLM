@@ -3,9 +3,6 @@
 venv/
 env/
 
-# uv
-uv.lock
-
 # Bytecode
 __pycache__/
 *.py[cod]
@@ -61,3 +58,4 @@ patch*.py
 patch*.pl
 fix_*.py
 generate_*.py
+rebuild_*.py

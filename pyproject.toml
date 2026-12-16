@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "acis2llm"
-version = "0.3.1"
+version = "0.4.0"
 description = "Agent-friendly helpers for the xmACIS2Py climate library — station discovery, multi-station fetch, and seasonal/monthly composites. Ships with the acis-weather skill."
 readme = "README.md"
 license = "MIT"
@@ -17,6 +17,9 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Atmospheric Science",
 ]
 
@@ -25,7 +28,6 @@ dependencies = [
     "xmacis2py>=2.5.1",
     "pandas>=2.0",
     "numpy>=1.24",
-    "litellm>=1.91.0",
 ]
 
 [project.urls]
