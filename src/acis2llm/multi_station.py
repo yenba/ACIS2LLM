@@ -13,41 +13,76 @@ The upstream multi-station function requires an explicit list of station IDs.
 There is no supported region-wide ``"ALL"`` sentinel.
 """
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import xmacis2py
 
+logger = logging.getLogger(__name__)
+
+#: ``DataFrame.attrs`` key listing stations whose fetch failed or returned no rows.
+FAILED_STATIONS_ATTR = "failed_stations"
+
 
 def _fetch_one(station, args):
+    """Fetch one station. Returns ``(station, df_or_None, error_or_None)``.
+
+    A TypeError means the caller passed a wrong argument, so it is raised
+    instead of being reported as "no data". Other errors (unknown station,
+    network failure, unexpected response) are returned as the reason.
+    """
+    a = args.copy()
+    a["station"] = station
     try:
-        a = args.copy()
-        a["station"] = station
-        return station, xmacis2py.get_single_station_acis_data(**a)
-    except Exception:
-        return station, None
+        df = xmacis2py.get_single_station_acis_data(**a)
+    except TypeError:
+        raise
+    except Exception as e:  # unknown station, network, bad response
+        logger.warning("fetch failed for station %r: %s: %s", station, type(e).__name__, e)
+        return station, None, f"{type(e).__name__}: {e}"
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return station, None, "no rows returned"
+    return station, df, None
+
+
+def _with_failures(df, failures):
+    if failures:
+        df.attrs[FAILED_STATIONS_ATTR] = failures
+    return df
 
 
 def _concat_aggregate(stations, args):
     with ThreadPoolExecutor() as ex:
         results = list(ex.map(lambda s: _fetch_one(s, args), stations))
     dfs = []
-    for station, df in results:
-        if isinstance(df, pd.DataFrame) and not df.empty:
-            if "station" not in df.columns:
-                df.insert(0, "station", station)
-            dfs.append(df)
-    return pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+    failures = []
+    for station, df, error in results:
+        if df is None:
+            failures.append({"station": station, "reason": error})
+            continue
+        if "station" not in df.columns:
+            df.insert(0, "station", station)
+        dfs.append(df)
+    out = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+    return _with_failures(out, failures)
 
 
 def _backfill(stations, args, label):
     with ThreadPoolExecutor() as ex:
-        results_map = dict(ex.map(lambda s: _fetch_one(s, args), stations))
+        results = {s: (df, err) for s, df, err in ex.map(lambda s: _fetch_one(s, args), stations)}
+
+    failures = [{"station": s, "reason": err} for s, (df, err) in results.items() if df is None]
+    if stations and results[stations[0]][0] is None:
+        logger.warning(
+            "primary station %r of %r returned no data; the result holds fallback stations only",
+            stations[0], label,
+        )
 
     base = None
     for s in stations:
-        df = results_map.get(s)
-        if not isinstance(df, pd.DataFrame) or df.empty:
+        df = results[s][0]
+        if df is None:
             continue
 
         if "Date" in df.columns:
@@ -58,11 +93,11 @@ def _backfill(stations, args, label):
         base = df if base is None else base.combine_first(df)
 
     if base is None:
-        return pd.DataFrame()
+        return _with_failures(pd.DataFrame(), failures)
 
     base = base.reset_index()
     base["station"] = label
-    return base
+    return _with_failures(base, failures)
 
 
 def fetch_stations(spec, **kwargs) -> pd.DataFrame:
@@ -86,7 +121,17 @@ def fetch_stations(spec, **kwargs) -> pd.DataFrame:
     Returns
     -------
     pandas.DataFrame
-        Empty DataFrame on total failure (network down, no rows, etc.).
+        Empty DataFrame on total failure (network down, unknown station, no
+        rows). Stations that failed or returned nothing are listed in
+        ``df.attrs["failed_stations"]`` as ``{"station", "reason"}`` dicts,
+        so a partial result (for example a backfill spec whose primary
+        station failed) can be told apart from a complete one.
+
+    Raises
+    ------
+    TypeError
+        For a wrong argument (for example a misspelled keyword), instead of
+        returning an empty frame that looks like "no data".
     """
     if not isinstance(spec, str):
         raise TypeError(f"spec must be a string, got {type(spec).__name__}")
@@ -98,17 +143,15 @@ def fetch_stations(spec, **kwargs) -> pd.DataFrame:
 
     args = {"station": spec, **kwargs}
 
-    try:
-        if "," in spec:
-            stations = [s.strip() for s in spec.split(",") if s.strip()]
-            return _concat_aggregate(stations, args)
+    if "," in spec:
+        stations = [s.strip() for s in spec.split(",") if s.strip()]
+        return _concat_aggregate(stations, args)
 
-        if "+" in spec:
-            stations = [s.strip() for s in spec.split("+") if s.strip()]
-            return _backfill(stations, args, label=spec)
+    if "+" in spec:
+        stations = [s.strip() for s in spec.split("+") if s.strip()]
+        return _backfill(stations, args, label=spec)
 
-        return xmacis2py.get_single_station_acis_data(**args)
-    except Exception:
-        import logging
-        logging.exception("fetch_stations failed for spec=%r", spec)
-        return pd.DataFrame()
+    station, df, error = _fetch_one(spec.strip(), args)
+    if df is None:
+        return _with_failures(pd.DataFrame(), [{"station": station, "reason": error}])
+    return df

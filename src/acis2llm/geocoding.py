@@ -6,10 +6,16 @@ proximity. Wraps the US Census Geocoder, Zippopotam.us, and the ACIS StnMeta
 endpoint.
 """
 
+import math
 import re
 from datetime import datetime
 
 import requests
+
+#: Co-located stations within this distance can backfill the best station.
+_BACKFILL_RADIUS_MILES = 10.0
+#: Score penalty per mile of distance (≈ the old 200 / 20000 per degree).
+_MILES_PER_DEGREE = 69.0
 
 CENSUS_GEOCODER_URL = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress"
 ZIPPOPOTAM_URL = "https://api.zippopotam.us/us"
@@ -31,6 +37,27 @@ def is_zip_code(location: str) -> bool:
     return bool(re.match(r"^\d{5}(-\d{4})?$", location.strip()))
 
 
+def _geocode_zip(zip_code: str, label: str = ""):
+    """Zippopotam lookup for a 5-digit ZIP. Returns a location dict or None.
+
+    ``label`` is the text shown after the place name (defaults to the ZIP).
+    """
+    try:
+        resp = requests.get(f"{ZIPPOPOTAM_URL}/{zip_code}", timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("places"):
+                place = data["places"][0]
+                return {
+                    "lat": float(place["latitude"]),
+                    "lon": float(place["longitude"]),
+                    "display_name": f"{place['place name']}, {place['state abbreviation']} {label or zip_code}",
+                }
+    except Exception:
+        pass
+    return None
+
+
 def geocode_census(location: str):
     """Resolve a location string to lat/lon via Zippopotam (for ZIPs) or US Census.
 
@@ -39,20 +66,9 @@ def geocode_census(location: str):
     location = location.strip()
 
     if is_zip_code(location):
-        try:
-            zip_only = location.split("-")[0]
-            resp = requests.get(f"{ZIPPOPOTAM_URL}/{zip_only}", timeout=10)
-            if resp.status_code == 200:
-                data = resp.json()
-                if data.get("places"):
-                    place = data["places"][0]
-                    return {
-                        "lat": float(place["latitude"]),
-                        "lon": float(place["longitude"]),
-                        "display_name": f"{place['place name']}, {place['state abbreviation']} {location}",
-                    }
-        except Exception:
-            pass
+        found = _geocode_zip(location.split("-")[0], label=location)
+        if found:
+            return found
 
     params = {"address": location, "benchmark": "Public_AR_Current", "format": "json"}
     try:
@@ -72,36 +88,60 @@ def geocode_census(location: str):
     return None
 
 
-def get_station_start_year(station: str) -> int:
-    """Earliest year of record for a station from ACIS StnMeta. Falls back to 1850."""
+def _split_spec(spec: str):
+    """Station IDs in a spec: ``"A"``, ``"A+B"`` (backfill) or ``"A,B"``."""
+    return [p.strip() for p in re.split(r"[+,]", spec) if p.strip()]
+
+
+def _one_start_year(station: str):
     try:
         payload = {"sids": station, "meta": "valid_daterange"}
         resp = requests.post(ACIS_STNMETA_URL, json=payload, timeout=10)
-        if resp.status_code == 200:
-            meta = resp.json().get("meta", [])
-            if meta:
-                valid_ranges = meta[0].get("valid_daterange", [])
-                earliest = 9999
-                for vr in valid_ranges:
-                    if vr and len(vr) >= 1:
-                        try:
-                            year = int(vr[0][:4])
-                            if year < earliest:
-                                earliest = year
-                        except (ValueError, IndexError):
-                            continue
-                if earliest != 9999:
-                    return earliest
+        if resp.status_code != 200:
+            return None
+        meta = resp.json().get("meta", [])
+        if not meta:
+            return None
+        earliest = None
+        for vr in meta[0].get("valid_daterange", []):
+            if vr and len(vr) >= 1:
+                try:
+                    year = int(vr[0][:4])
+                except (ValueError, IndexError, TypeError):
+                    continue
+                earliest = year if earliest is None else min(earliest, year)
+        return earliest
     except Exception:
-        pass
-    return 1850
+        return None
+
+
+def get_station_start_year(station: str):
+    """Earliest year of record for a station spec, from ACIS StnMeta.
+
+    Each ID in a ``"A+B"`` or ``"A,B"`` spec is looked up and the earliest
+    year wins. Returns ``None`` when no ID could be looked up (unknown
+    station, network failure), so the caller can decide what to do instead of
+    silently requesting data back to 1850.
+    """
+    years = [y for y in (_one_start_year(sid) for sid in _split_spec(station)) if y is not None]
+    return min(years) if years else None
 
 
 def _looks_like_station_id(location: str) -> bool:
-    return (
-        (len(location) == 4 and location.isalpha() and location.upper() == location)
-        or (len(location) == 5 and location.isdigit())
+    """4-letter airport codes (any case) and 5-digit WBAN numbers."""
+    return (len(location) == 4 and location.isalpha()) or (
+        len(location) == 5 and location.isdigit()
     )
+
+
+def _distance_miles(lat1, lon1, lat2, lon2):
+    """Great-circle distance in miles."""
+    r = 3958.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
 
 
 def _pick_primary_id(sids):
@@ -190,13 +230,16 @@ def _bbox_search(lat, lon, target_state, current_year, prioritize_distance=False
         earliest, latest = _date_range(stn.get("valid_daterange", []))
         if earliest == 9999:
             continue
+        primary_id, all_ids = _pick_primary_id(stn.get("sids", []))
+        if not primary_id:
+            # No usable ID: it could never be fetched.
+            continue
         is_active = latest >= current_year - 1
-        stn_ll = stn.get("ll", [0, 0])
-        dist = ((stn_ll[0] - lon) ** 2 + (stn_ll[1] - lat) ** 2) ** 0.5
+        stn_ll = stn.get("ll") or [lon, lat]
+        dist_mi = _distance_miles(lat, lon, stn_ll[1], stn_ll[0])
         state_match = (stn.get("state") == target_state) if target_state else True
 
-        primary_id, all_ids = _pick_primary_id(stn.get("sids", []))
-        has_icao = primary_id is not None and (
+        has_icao = (
             (primary_id.startswith("K") and len(primary_id) == 4)
             or (primary_id.startswith(("PA", "PH")) and len(primary_id) == 4)
         )
@@ -207,13 +250,13 @@ def _bbox_search(lat, lon, target_state, current_year, prioritize_distance=False
         score -= earliest - 1800
         if state_match:
             score += 2000
-            
+
         distance_penalty = 20000 if prioritize_distance else 200
-        score -= dist * distance_penalty
+        score -= (dist_mi / _MILES_PER_DEGREE) * distance_penalty
 
         scored.append({
             "score": score,
-            "id": primary_id or "Unknown",
+            "id": primary_id,
             "name": stn.get("name"),
             "state": stn.get("state"),
             "coordinates": stn_ll,
@@ -221,7 +264,7 @@ def _bbox_search(lat, lon, target_state, current_year, prioritize_distance=False
             "latest_end": latest,
             "is_active": is_active,
             "has_icao": has_icao,
-            "dist": dist,
+            "dist_mi": dist_mi,
             "all_ids": all_ids,
         })
 
@@ -247,12 +290,24 @@ def find_best_station(location: str, prioritize_distance: bool = False):
         return {"error": "Empty location. Provide a 5-digit ZIP, a 4-letter airport code, or a US street address."}
     current_year = datetime.now().year
 
-    if _looks_like_station_id(location):
-        direct = _try_direct_id(location)
+    geo = None
+    if len(location) == 5 and location.isdigit():
+        # A 5-digit string is usually a ZIP, but can also be a WBAN station
+        # number. Some ZIPs equal a WBAN number elsewhere in the country, so
+        # treat it as a ZIP first and only fall back to a direct ID lookup
+        # for a number Zippopotam does not know.
+        geo = _geocode_zip(location)
+        if not geo:
+            direct = _try_direct_id(location)
+            if direct:
+                return direct
+    elif _looks_like_station_id(location):
+        direct = _try_direct_id(location.upper())
         if direct:
             return direct
 
-    geo = geocode_census(location)
+    if geo is None:
+        geo = geocode_census(location)
     if not geo:
         return {
             "error": (
@@ -278,13 +333,24 @@ def find_best_station(location: str, prioritize_distance: bool = False):
 
     best = scored[0]
 
-    # Backfill: if a co-located (within ~10mi) station has an earlier start, thread the IDs
-    threaded_id = best["id"]
+    # Backfill: co-located (within ~10 mi) stations whose records start
+    # earlier extend the best station back in time. Chain each one that
+    # reaches further back, newest first, so "A+B+C" fills gaps in order.
+    threaded = [best["id"]]
     combined_start = best["earliest_start"]
-    for s in scored:
-        if s["dist"] < 0.15 and s["earliest_start"] < combined_start:
-            threaded_id = f"{best['id']}+{s['id']}"
+    best_ll = best["coordinates"]
+    nearby = []
+    for s in scored[1:]:
+        if s["id"] in threaded:
+            continue
+        d = _distance_miles(best_ll[1], best_ll[0], s["coordinates"][1], s["coordinates"][0])
+        if d <= _BACKFILL_RADIUS_MILES and s["earliest_start"] < best["earliest_start"]:
+            nearby.append(s)
+    for s in sorted(nearby, key=lambda s: s["earliest_start"], reverse=True):
+        if s["earliest_start"] < combined_start:
+            threaded.append(s["id"])
             combined_start = s["earliest_start"]
+    threaded_id = "+".join(threaded)
 
     return {
         "station_id": threaded_id,

@@ -6,15 +6,14 @@ the per-period statistics in ``xmacis2py.analysis``.
 """
 
 import calendar
-from datetime import datetime
+import functools
+from datetime import date
 
 import numpy as np
 import pandas as pd
 
-
 from acis2llm.geocoding import get_station_start_year
-from acis2llm.multi_station import fetch_stations
-import functools
+from acis2llm.multi_station import FAILED_STATIONS_ATTR, fetch_stations
 
 def _handle_variable_alias(func):
     @functools.wraps(func)
@@ -42,6 +41,88 @@ VARIABLE_COLUMN_MAP = {
     "tdpa": "Average Temperature Departure",
 }
 
+_AGGREGATIONS = ("sum", "mean", "max", "min")
+
+#: Minimum observed days for a month to count as a full month (and per month
+#: of a season), so the current, unfinished month does not count as a year.
+_MIN_DAYS_PER_MONTH = 20
+
+
+class _NoData(Exception):
+    """Nothing to compute from: the fetch failed or returned no rows."""
+
+
+def _resolve_column(parameter):
+    """Map a short code (any case) or a full column name to the column name."""
+    if not isinstance(parameter, str) or not parameter.strip():
+        raise ValueError(f"parameter must be a non-empty string, got {parameter!r}")
+    key = parameter.strip().lower()
+    if key in VARIABLE_COLUMN_MAP:
+        return VARIABLE_COLUMN_MAP[key]
+    for column in VARIABLE_COLUMN_MAP.values():
+        if column.lower() == key:
+            return column
+    raise ValueError(
+        f"Unknown parameter {parameter!r}. Use a short code "
+        f"({', '.join(VARIABLE_COLUMN_MAP)}) or a full column name "
+        f"({', '.join(VARIABLE_COLUMN_MAP.values())})."
+    )
+
+
+def _check_aggregation(aggregation):
+    if aggregation not in _AGGREGATIONS:
+        raise ValueError(
+            f"Unknown aggregation {aggregation!r}. Use one of: {', '.join(_AGGREGATIONS)}."
+        )
+
+
+def _check_station(station):
+    """Composites work on one place: a single station or a backfill spec."""
+    if not isinstance(station, str) or not station.strip():
+        raise ValueError(f"station must be a non-empty string, got {station!r}")
+    if "," in station:
+        raise ValueError(
+            "Composites take one station or a backfill spec ('KNYC+OLDER'), not a "
+            f"comma list ({station!r}): rows from different stations would be added "
+            "together as if they were one place. Call the composite once per station."
+        )
+
+
+def _clamp_to_today(iso_date):
+    """ACIS has no data after today; don't ask for it."""
+    return min(date.fromisoformat(iso_date), date.today()).isoformat()
+
+
+def _fetch(station, start_date, end_date):
+    """Fetch rows for a composite, or raise _NoData with the reason."""
+    end_date = _clamp_to_today(end_date)
+    df = fetch_stations(station, start_date=start_date, end_date=end_date)
+    if df.empty or "Date" not in df.columns:
+        failed = df.attrs.get(FAILED_STATIONS_ATTR) or []
+        reason = "; ".join(f"{f['station']}: {f['reason']}" for f in failed)
+        raise _NoData(
+            f"No data returned for {station} between {start_date} and {end_date}"
+            + (f" ({reason})" if reason else "")
+            + ". Check the station ID, or try again later if the ACIS service is down."
+        )
+    return df
+
+
+def _no_data_as(kind):
+    """Turn _NoData into the documented empty result for a composite."""
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            try:
+                return func(*args, **kwargs)
+            except _NoData as e:
+                if kind == "error":
+                    return {"error": str(e)}
+                return {"table": [], "summary": str(e)}
+        return wrapper
+    return decorate
+
+
 _MONTH_NAMES = {name.lower(): num for num, name in enumerate(calendar.month_name) if num}
 _MONTH_ABBRS = {name.lower(): num for num, name in enumerate(calendar.month_abbr) if num}
 
@@ -55,6 +136,10 @@ _SEASON_MAP = {
 
 
 def _parse_month(month_input):
+    if isinstance(month_input, bool):
+        raise ValueError(f"Could not parse month: {month_input!r}")
+    if isinstance(month_input, float) and month_input.is_integer():
+        month_input = int(month_input)
     if isinstance(month_input, int):
         if 1 <= month_input <= 12:
             return month_input
@@ -162,7 +247,7 @@ def _aggregate_seasonal_by_year(df, column, season_months, aggregation="sum",
     ).reset_index()
 
     # Drop partial seasons (require ~20 days per month)
-    min_days = len(season_months) * 20
+    min_days = len(season_months) * _MIN_DAYS_PER_MONTH
     grouped = grouped[grouped["obs_count"] >= min_days]
 
     table = []
@@ -251,9 +336,10 @@ def _calculate_frequency(df, column, threshold, comparison, month=None, season=N
     # (December of the final year, with no following Jan/Feb). Counting those
     # as full "years" inflates the denominator in the X-of-N summary. Require
     # ~20 days per season month, mirroring _aggregate_seasonal_by_year.
-    if season is not None:
-        min_days = len(target_months) * 20
-        grouped = grouped[grouped["total_days"] >= min_days]
+    # The same rule applies to a single month: the current, unfinished month
+    # must not count as a full year.
+    min_days = len(target_months) * _MIN_DAYS_PER_MONTH
+    grouped = grouped[grouped["total_days"] >= min_days]
 
     if grouped.empty:
         return {"error": "No years with sufficient data found."}
@@ -290,12 +376,22 @@ def _calculate_frequency(df, column, threshold, comparison, month=None, season=N
 
 
 def _resolve_year_window(station, start_year, end_year):
-    first = start_year if start_year is not None else get_station_start_year(station)
-    last = end_year if end_year is not None else pd.Timestamp.now().year
+    if start_year is not None:
+        first = start_year
+    else:
+        first = get_station_start_year(station)
+        if first is None:
+            raise _NoData(
+                f"Could not look up when the record for {station} starts (the ACIS "
+                "metadata request failed or the station is unknown). Check the station "
+                "ID, pass start_year=..., or try again later."
+            )
+    last = end_year if end_year is not None else date.today().year
     return first, last
 
 
 @_handle_variable_alias
+@_no_data_as("error")
 def frequency_of_occurrence(station, parameter, threshold, comparison,
                              month=None, season=None, start_year=None, end_year=None):
     """How often (across years) a daily threshold is met in a given month or season.
@@ -328,38 +424,40 @@ def frequency_of_occurrence(station, parameter, threshold, comparison,
     if month is not None and season is not None:
         raise ValueError("Provide 'month' or 'season', not both.")
 
-    column = VARIABLE_COLUMN_MAP.get(parameter, parameter)
+    _check_station(station)
+    column = _resolve_column(parameter)
+    month_num = _parse_month(month) if month is not None else None
+    season_months = _get_season_months(season) if season is not None else None
     first_year, last_year = _resolve_year_window(station, start_year, end_year)
 
-    if month is not None:
-        month_num = _parse_month(month)
+    if month_num is not None:
         last_day = calendar.monthrange(last_year, month_num)[1]
         start_date = f"{first_year}-{month_num:02d}-01"
         end_date = f"{last_year}-{month_num:02d}-{last_day:02d}"
-        df = fetch_stations(station, start_date=start_date, end_date=end_date)
+        df = _fetch(station, start_date, end_date)
         return _calculate_frequency(df, column, threshold, comparison,
                                      month=month_num,
                                      start_year=start_year, end_year=end_year)
 
-    season_months = _get_season_months(season)
-    if 12 in season_months and 1 in season_months:
-        feb_last = calendar.monthrange(last_year, 2)[1]
-        start_date = f"{first_year - 1}-12-01"
-        end_date = f"{last_year}-02-{feb_last:02d}"
-    else:
-        first_month = min(season_months)
-        last_month = max(season_months)
-        last_day = calendar.monthrange(last_year, last_month)[1]
-        start_date = f"{first_year}-{first_month:02d}-01"
-        end_date = f"{last_year}-{last_month:02d}-{last_day:02d}"
-
-    df = fetch_stations(station, start_date=start_date, end_date=end_date)
+    start_date, end_date = _season_window(season_months, first_year, last_year)
+    df = _fetch(station, start_date, end_date)
     return _calculate_frequency(df, column, threshold, comparison,
                                  season=season,
                                  start_year=start_year, end_year=end_year)
 
 
+def _season_window(season_months, first_year, last_year):
+    if 12 in season_months and 1 in season_months:
+        feb_last = calendar.monthrange(last_year, 2)[1]
+        return f"{first_year - 1}-12-01", f"{last_year}-02-{feb_last:02d}"
+    first_month = min(season_months)
+    last_month = max(season_months)
+    last_day = calendar.monthrange(last_year, last_month)[1]
+    return f"{first_year}-{first_month:02d}-01", f"{last_year}-{last_month:02d}-{last_day:02d}"
+
+
 @_handle_variable_alias
+@_no_data_as("table")
 def seasonal_summary(station, parameter, season, start_year=None, end_year=None,
                       aggregation="sum"):
     """Aggregate a variable across a meteorological season, year by year.
@@ -373,28 +471,21 @@ def seasonal_summary(station, parameter, season, start_year=None, end_year=None,
             "summary": str,
         }
     """
+    _check_station(station)
     season_months = _get_season_months(season)
-    column = VARIABLE_COLUMN_MAP.get(parameter, parameter)
+    column = _resolve_column(parameter)
+    _check_aggregation(aggregation)
     first_year, last_year = _resolve_year_window(station, start_year, end_year)
 
-    if 12 in season_months and 1 in season_months:
-        feb_last = calendar.monthrange(last_year, 2)[1]
-        start_date = f"{first_year - 1}-12-01"
-        end_date = f"{last_year}-02-{feb_last:02d}"
-    else:
-        first_month = min(season_months)
-        last_month = max(season_months)
-        last_day = calendar.monthrange(last_year, last_month)[1]
-        start_date = f"{first_year}-{first_month:02d}-01"
-        end_date = f"{last_year}-{last_month:02d}-{last_day:02d}"
-
-    df = fetch_stations(station, start_date=start_date, end_date=end_date)
+    start_date, end_date = _season_window(season_months, first_year, last_year)
+    df = _fetch(station, start_date, end_date)
     return _aggregate_seasonal_by_year(df, column, season_months,
                                         aggregation=aggregation,
                                         start_year=start_year, end_year=end_year)
 
 
 @_handle_variable_alias
+@_no_data_as("table")
 def monthly_totals_by_year(station, parameter, month, start_year=None, end_year=None,
                             aggregation="sum"):
     """Aggregate a variable for one calendar month across many years.
@@ -403,19 +494,25 @@ def monthly_totals_by_year(station, parameter, month, start_year=None, end_year=
 
     Returns a dict (NOT a DataFrame):
         {
-            "table": [{"year": int, "value": float|None, "missing_days": int}, ...],
+            "table": [{"year": int, "value": float|None, "missing_days": int,
+                       "partial": bool}, ...],
             "summary": str,
         }
+
+    ``partial`` is True when the year has fewer observations than days in
+    the month (for example the current, unfinished month).
     """
+    _check_station(station)
     month_num = _parse_month(month)
-    column = VARIABLE_COLUMN_MAP.get(parameter, parameter)
+    column = _resolve_column(parameter)
+    _check_aggregation(aggregation)
     first_year, last_year = _resolve_year_window(station, start_year, end_year)
 
     last_day = calendar.monthrange(last_year, month_num)[1]
     start_date = f"{first_year}-{month_num:02d}-01"
     end_date = f"{last_year}-{month_num:02d}-{last_day:02d}"
 
-    df = fetch_stations(station, start_date=start_date, end_date=end_date)
+    df = _fetch(station, start_date, end_date)
     return _aggregate_monthly_by_year(df, column, month_num,
                                        aggregation=aggregation,
                                        start_year=start_year, end_year=end_year)
@@ -442,104 +539,122 @@ def monthly_threshold_counts(station, parameter, threshold, comparison,
 @_handle_variable_alias
 def calendar_date_records(
     station: str,
-    month: int,
+    month,
     day: int,
     parameter: str,
     n: int = 5,
     start_year: int | None = None,
     end_year: int | None = None,
+    ascending: bool = False,
 ) -> dict:
     """Rank historical values for a specific calendar date across all years.
 
-    For example, find the hottest July 4th on record, or see where this year's
-    precipitation ranks for a given date.
+    For example, find the hottest July 4th on record, the coldest New Year's
+    Day (``ascending=True``), or see where this year's precipitation ranks for
+    a given date.
 
     Parameters
     ----------
     station : str
-        Station identifier (e.g. ``"KNYC"``).
-    month : int
-        Calendar month (1–12).
+        Station identifier (e.g. ``"KNYC"``) or backfill spec (``"A+B"``).
+    month : int or str
+        Calendar month: 1–12 or a name (``"July"``, ``"jul"``).
     day : int
-        Calendar day of month.
+        Calendar day of month (Feb 29 is allowed).
     parameter : str
         Short code (e.g. ``"tmax"``) or full column name
-        (e.g. ``"Maximum Temperature"``).
+        (e.g. ``"Maximum Temperature"``), any case.
     n : int, optional
         Number of top records to return, by default 5.
     start_year : int or None, optional
         First year to include. Defaults to the station's start year.
     end_year : int or None, optional
         Last year to include. Defaults to the current year.
+    ascending : bool, optional
+        ``False`` (default) ranks highest first; ``True`` ranks lowest first
+        (coldest, driest).
 
     Returns
     -------
     dict
         ``current_year`` : int
-            This calendar year.
+            The year being compared: ``end_year`` if given and in the past,
+            else this calendar year.
         ``current_value`` : float or None
-            This year's value, or ``None`` if no data yet.
+            That year's value, or ``None`` if there is no data for it.
         ``current_rank`` : int or None
-            Rank where 1 = highest. ``None`` if no current data.
+            Rank where 1 = most extreme in the chosen direction. Tied values
+            share the best rank. ``None`` if no data for that year.
         ``is_record`` : bool
-            ``True`` if ``current_rank == 1``.
+            ``True`` if ``current_rank == 1`` (ties included).
         ``top_n`` : list of dict
             Top *n* years, each with ``rank``, ``year``, ``value``.
         ``total_years`` : int
             Years with non-null data for this date.
         ``summary`` : str
             Human-readable summary sentence.
+        ``error`` : str
+            Only present when no data could be fetched.
     """
-    column = VARIABLE_COLUMN_MAP.get(parameter.lower(), parameter)
-    first_year, last_year = _resolve_year_window(station, start_year, end_year)
+    _check_station(station)
+    month = _parse_month(month)
+    if isinstance(day, bool) or not isinstance(day, int):
+        raise ValueError(f"day must be an integer, got {day!r}")
+    # 2000 is a leap year, so Feb 29 passes.
+    days_in_month = calendar.monthrange(2000, month)[1]
+    if not 1 <= day <= days_in_month:
+        raise ValueError(f"{calendar.month_name[month]} has no day {day}")
+    column = _resolve_column(parameter)
 
-    df = fetch_stations(
-        station,
-        start_date=f"{first_year}-01-01",
-        end_date=f"{last_year}-12-31",
-    )
-
-    df["Date"] = pd.to_datetime(df["Date"])
-    df["_month"] = df["Date"].dt.month
-    df["_day"] = df["Date"].dt.day
-    filtered = df[(df["_month"] == month) & (df["_day"] == day)].copy()
-
-    current_year = pd.Timestamp.now().year
+    this_year = date.today().year
+    report_year = min(end_year, this_year) if end_year is not None else this_year
     month_name = calendar.month_name[month]
     date_label = f"{month_name} {day}"
+    direction = "lowest" if ascending else "highest"
 
-    if filtered.empty:
-        return {
-            "current_year": current_year,
+    def empty(summary, error=None):
+        out = {
+            "current_year": report_year,
             "current_value": None,
             "current_rank": None,
             "is_record": False,
             "top_n": [],
             "total_years": 0,
-            "summary": f"No data for {date_label} {column}.",
+            "summary": summary,
         }
+        if error:
+            out["error"] = error
+        return out
+
+    try:
+        first_year, last_year = _resolve_year_window(station, start_year, end_year)
+        df = _fetch(station, f"{first_year}-01-01", f"{last_year}-12-31")
+    except _NoData as e:
+        return empty(str(e), error=str(e))
+
+    df = df.copy()
+    df["Date"] = pd.to_datetime(df["Date"])
+    filtered = df[(df["Date"].dt.month == month) & (df["Date"].dt.day == day)].copy()
+    if start_year is not None:
+        filtered = filtered[filtered["Date"].dt.year >= start_year]
+    if end_year is not None:
+        filtered = filtered[filtered["Date"].dt.year <= end_year]
+
+    if filtered.empty:
+        return empty(f"No data for {date_label} {column}.")
 
     filtered[column] = pd.to_numeric(filtered[column], errors="coerce")
     filtered = filtered.dropna(subset=[column])
     filtered["_year"] = filtered["Date"].dt.year
 
     if filtered.empty:
-        return {
-            "current_year": current_year,
-            "current_value": None,
-            "current_rank": None,
-            "is_record": False,
-            "top_n": [],
-            "total_years": 0,
-            "summary": f"No data for {date_label} {column}.",
-        }
+        return empty(f"No data for {date_label} {column}.")
 
-    ranked = filtered.sort_values(column, ascending=False).reset_index(drop=True)
-    ranked["_rank"] = range(1, len(ranked) + 1)
+    ranked = filtered.sort_values([column, "_year"], ascending=[ascending, True]).reset_index(drop=True)
+    ranked["_rank"] = ranked[column].rank(method="min", ascending=ascending).astype(int)
     total_years = len(ranked)
 
-    # Current year lookup
-    cur_row = ranked[ranked["_year"] == current_year]
+    cur_row = ranked[ranked["_year"] == report_year]
     if cur_row.empty:
         current_value = None
         current_rank = None
@@ -559,17 +674,17 @@ def calendar_date_records(
 
     if current_value is not None:
         summary = (
-            f"{date_label} {column}: {current_year} value {current_value} "
-            f"ranks #{current_rank} of {total_years} years"
+            f"{date_label} {column}: {report_year} value {current_value} "
+            f"ranks #{current_rank} ({direction} first) of {total_years} years"
         )
     else:
         summary = (
-            f"{date_label} {column}: no {current_year} data yet, "
+            f"{date_label} {column}: no {report_year} data, "
             f"{total_years} years on record"
         )
 
     return {
-        "current_year": current_year,
+        "current_year": report_year,
         "current_value": current_value,
         "current_rank": current_rank,
         "is_record": is_record,
