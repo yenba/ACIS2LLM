@@ -25,7 +25,18 @@ logger = logging.getLogger(__name__)
 FAILED_STATIONS_ATTR = "failed_stations"
 
 
-def _fetch_one(station, args):
+def _fetcher(every_year):
+    """The function that fetches one station.
+
+    Looked up at call time so tests can patch ``xmacis2py``.
+    """
+    if every_year:
+        from acis2llm.acis_direct import get_yearly_station_data
+        return get_yearly_station_data
+    return xmacis2py.get_single_station_acis_data
+
+
+def _fetch_one(station, args, every_year=False):
     """Fetch one station. Returns ``(station, df_or_None, error_or_None)``.
 
     A TypeError means the caller passed a wrong argument, so it is raised
@@ -35,7 +46,7 @@ def _fetch_one(station, args):
     a = args.copy()
     a["station"] = station
     try:
-        df = xmacis2py.get_single_station_acis_data(**a)
+        df = _fetcher(every_year)(**a)
     except TypeError:
         raise
     except Exception as e:  # unknown station, network, bad response
@@ -52,9 +63,9 @@ def _with_failures(df, failures):
     return df
 
 
-def _concat_aggregate(stations, args):
+def _concat_aggregate(stations, args, every_year=False):
     with ThreadPoolExecutor() as ex:
-        results = list(ex.map(lambda s: _fetch_one(s, args), stations))
+        results = list(ex.map(lambda s: _fetch_one(s, args, every_year), stations))
     dfs = []
     failures = []
     for station, df, error in results:
@@ -68,9 +79,9 @@ def _concat_aggregate(stations, args):
     return _with_failures(out, failures)
 
 
-def _backfill(stations, args, label):
+def _backfill(stations, args, label, every_year=False):
     with ThreadPoolExecutor() as ex:
-        results = {s: (df, err) for s, df, err in ex.map(lambda s: _fetch_one(s, args), stations)}
+        results = {s: (df, err) for s, df, err in ex.map(lambda s: _fetch_one(s, args, every_year), stations)}
 
     failures = [{"station": s, "reason": err} for s, (df, err) in results.items() if df is None]
     if stations and results[stations[0]][0] is None:
@@ -100,7 +111,7 @@ def _backfill(stations, args, label):
     return _with_failures(base, failures)
 
 
-def fetch_stations(spec, **kwargs) -> pd.DataFrame:
+def fetch_stations(spec, every_year=False, **kwargs) -> pd.DataFrame:
     """Fetch ACIS data for one or more stations.
 
     Parameters
@@ -113,6 +124,12 @@ def fetch_stations(spec, **kwargs) -> pd.DataFrame:
         - Plus-separated for backfill (``"KNYC+OLDER"`` — primary + fallback in priority order)
         - ``"ALL"`` is not supported. xmACIS2Py 2.5.1 requires explicit station
         IDs; pass them as a comma-separated spec instead.
+    every_year : bool
+        Fetch only ``start_date``'s month and day, once a year up to
+        ``end_date``, straight from ACIS (`acis2llm.acis_direct`). Far less
+        data for one calendar date across many years. Only ``start_date``
+        and ``end_date`` are accepted with it. In years without Feb 29, a
+        Feb 29 series returns Feb 28; filter by date.
     **kwargs
         Forwarded to the underlying xmACIS2Py call. Common ones:
         ``start_date``, ``end_date``, ``from_when``, ``time_delta``,
@@ -145,13 +162,13 @@ def fetch_stations(spec, **kwargs) -> pd.DataFrame:
 
     if "," in spec:
         stations = [s.strip() for s in spec.split(",") if s.strip()]
-        return _concat_aggregate(stations, args)
+        return _concat_aggregate(stations, args, every_year)
 
     if "+" in spec:
         stations = [s.strip() for s in spec.split("+") if s.strip()]
-        return _backfill(stations, args, label=spec)
+        return _backfill(stations, args, label=spec, every_year=every_year)
 
-    station, df, error = _fetch_one(spec.strip(), args)
+    station, df, error = _fetch_one(spec.strip(), args, every_year)
     if df is None:
         return _with_failures(pd.DataFrame(), [{"station": station, "reason": error}])
     return df

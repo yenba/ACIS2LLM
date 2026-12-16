@@ -4,11 +4,12 @@ Open issues that need a human decision, external evidence, or a larger design ch
 
 ## From the December 2026 security and bug review
 
-- **IMP-05, fetch less data.** `calendar_date_records` and month composites still
-  fetch every day in the year window. `xmacis2py` has no per-day or per-month
-  query, so fixing this means calling ACIS directly or caching the full record
-  per session. Not done: correctness first, and agents rarely ask more than a
-  few questions per station.
+- **IMP-05, fetch less data (partly done).** `calendar_date_records` now asks
+  ACIS for one row per year (an element interval of one year) instead of every
+  day: identical results, about half the time, and roughly 3 KB instead of
+  900 KB for a long record. Month and season composites still fetch every day
+  between the first and last month: ACIS `StnData` ignores `groupby`, and one
+  request per year is slower and puts more load on ACIS than one large request.
 - **BUG-18, history images.** Inline images now show an "Image not found" note
   with a retry button, and images load only after the message finishes streaming,
   so a chart written during the run is there. A message still shows
