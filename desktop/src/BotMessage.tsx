@@ -40,11 +40,14 @@ function openInBrowser(e: MouseEvent, href: string) {
 
 function WorkspaceImage({
   path,
+  snapshot,
   alt,
   caption = true,
   reportMissing = false,
 }: {
   path: string;
+  /** Id of the copy saved when the answer finished; shown instead of today's file. */
+  snapshot?: string;
   alt?: string;
   caption?: boolean;
   /** Show a note when the file can't be loaded (explicit markdown images). */
@@ -59,7 +62,11 @@ function WorkspaceImage({
     let cancelled = false;
     setSrc(null);
     setFailed(false);
-    invoke<string>("load_workspace_image", { path })
+    const load = snapshot
+      ? invoke<string>("load_image_snapshot", { id: snapshot })
+          .catch(() => invoke<string>("load_workspace_image", { path }))
+      : invoke<string>("load_workspace_image", { path });
+    load
       .then((dataUrl) => {
         if (!cancelled) setSrc(dataUrl);
       })
@@ -69,7 +76,7 @@ function WorkspaceImage({
     return () => {
       cancelled = true;
     };
-  }, [path, attempt]);
+  }, [path, snapshot, attempt]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -164,9 +171,12 @@ function WorkspaceImage({
  */
 export const BotMessageBody = memo(function BotMessageBody({
   content,
+  images,
   streaming,
 }: {
   content: string;
+  /** Saved image copies by path (see Message.images). */
+  images?: Record<string, string>;
   streaming: boolean;
 }) {
   const sanitized = useMemo(() => sanitizeForMarkdown(content), [content]);
@@ -222,6 +232,7 @@ export const BotMessageBody = memo(function BotMessageBody({
             return (
               <WorkspaceImage
                 path={normalized}
+                snapshot={images?.[normalized]}
                 alt={typeof alt === "string" ? alt : undefined}
                 caption={false}
                 reportMissing
@@ -247,7 +258,7 @@ export const BotMessageBody = memo(function BotMessageBody({
       {workspaceImages.length > 0 && (
         <div className="not-prose mt-4 flex flex-col gap-3">
           {workspaceImages.map((path) => (
-            <WorkspaceImage key={path} path={path} />
+            <WorkspaceImage key={path} path={path} snapshot={images?.[path]} />
           ))}
         </div>
       )}

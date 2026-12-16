@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tauri::{AppHandle, Manager};
@@ -22,7 +23,6 @@ fn signature_matches(mime: &str, bytes: &[u8]) -> bool {
 /// where the open file really is. Model-run commands can write in the
 /// workspace, so a path checked a moment ago may have been swapped for a link.
 fn open_confined(path: &Path, root: &Path) -> Result<File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -73,6 +73,16 @@ fn mime_for_extension(path: &Path) -> Option<&'static str> {
 }
 
 pub fn load_workspace_image_at(workspace: &Path, requested: &str) -> Result<String, String> {
+    let (mime, bytes) = read_workspace_image_at(workspace, requested)?;
+    Ok(data_url(mime, &bytes))
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{};base64,{}", mime, STANDARD.encode(bytes))
+}
+
+/// The bytes of a workspace image and its type, after every check.
+fn read_workspace_image_at(workspace: &Path, requested: &str) -> Result<(&'static str, Vec<u8>), String> {
     let requested = requested
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\'' | '`'));
@@ -122,7 +132,131 @@ pub fn load_workspace_image_at(workspace: &Path, requested: &str) -> Result<Stri
     if !signature_matches(mime, &bytes) {
         return Err("file content is not a supported image".to_string());
     }
-    Ok(format!("data:{};base64,{}", mime, STANDARD.encode(bytes)))
+    Ok((mime, bytes))
+}
+
+// History keeps its own copy of each image an answer showed, so an old
+// message does not show whatever file is at that path today. Copies are
+// named by their SHA-256, so the same chart is stored once.
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        _ => "webp",
+    }
+}
+
+/// A snapshot id is `<64 hex digits>.<png|jpg|gif|webp>` and nothing else.
+fn valid_snapshot_id(id: &str) -> bool {
+    let Some((hash, ext)) = id.split_once('.') else { return false };
+    hash.len() == 64
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(ext, "png" | "jpg" | "gif" | "webp")
+}
+
+/// Copy a workspace image into the snapshot store. Returns its id.
+pub fn snapshot_workspace_image_at(workspace: &Path, store: &Path, requested: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let (mime, bytes) = read_workspace_image_at(workspace, requested)?;
+    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{:02x}", b)).collect();
+    let id = format!("{}.{}", hash, extension_for_mime(mime));
+    fs::create_dir_all(store).map_err(|e| format!("could not create the image store: {}", e))?;
+    let target = store.join(&id);
+    if !target.is_file() {
+        // Write beside it, then rename, so a crash never leaves half a file under the final name.
+        let partial = store.join(format!("{}.partial-{}", id, std::process::id()));
+        fs::write(&partial, &bytes).map_err(|e| format!("could not save image copy: {}", e))?;
+        fs::rename(&partial, &target).map_err(|e| {
+            let _ = fs::remove_file(&partial);
+            format!("could not save image copy: {}", e)
+        })?;
+    }
+    Ok(id)
+}
+
+pub fn load_image_snapshot_at(store: &Path, id: &str) -> Result<String, String> {
+    if !valid_snapshot_id(id) {
+        return Err("invalid image snapshot id".to_string());
+    }
+    let path = store.join(id);
+    let mime = mime_for_extension(&path).ok_or_else(|| "unsupported image type".to_string())?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("image copy not found: {}", e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read image copy: {}", e))?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES || !signature_matches(mime, &bytes) {
+        return Err("image copy is not a supported image".to_string());
+    }
+    Ok(data_url(mime, &bytes))
+}
+
+/// Delete stored copies that `keep` does not name. Returns how many went.
+/// Only files named like snapshots are touched; a missing store is empty.
+pub fn prune_image_snapshots_at(store: &Path, keep: &[String]) -> Result<usize, String> {
+    let entries = match fs::read_dir(store) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("could not read the image store: {}", e)),
+    };
+    let keep: std::collections::HashSet<&str> = keep.iter().map(String::as_str).collect();
+    let mut deleted = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let is_partial = name.contains(".partial-");
+        if !(valid_snapshot_id(name) || is_partial) || keep.contains(name) {
+            continue;
+        }
+        let Ok(meta) = entry.path().symlink_metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => deleted += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not delete {}: {}", name, e)),
+        }
+    }
+    Ok(deleted)
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map_err(|e| format!("Could not resolve app data dir: {}", e))
+}
+
+#[tauri::command]
+pub async fn snapshot_workspace_image(app: AppHandle, path: String) -> Result<String, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        snapshot_workspace_image_at(&dir.join("workspace"), &dir.join("image-snapshots"), &path)
+    })
+    .await
+    .map_err(|e| format!("image copy failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn load_image_snapshot(app: AppHandle, id: String) -> Result<String, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || load_image_snapshot_at(&dir.join("image-snapshots"), &id))
+        .await
+        .map_err(|e| format!("image load failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn prune_image_snapshots(app: AppHandle, keep: Vec<String>) -> Result<usize, String> {
+    let dir = data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || prune_image_snapshots_at(&dir.join("image-snapshots"), &keep))
+        .await
+        .map_err(|e| format!("image prune failed: {}", e))?
 }
 
 /// Runs off the main thread: a read and base64 encode of a large image must
@@ -207,6 +341,58 @@ mod tests {
         assert!(load_workspace_image_at(&workspace, "missing.png").is_err());
         assert!(load_workspace_image_at(&workspace, "notes.txt").is_err());
         assert!(load_workspace_image_at(&workspace, "   ").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshots_keep_the_image_as_it_was() {
+        let dir = temp_dir("snapshot");
+        let workspace = dir.join("workspace");
+        let store = dir.join("image-snapshots");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("chart.png"), PNG).unwrap();
+
+        let id = snapshot_workspace_image_at(&workspace, &store, "chart.png").unwrap();
+        assert!(valid_snapshot_id(&id) && id.ends_with(".png"), "{}", id);
+        // The same bytes give the same id and one file.
+        assert_eq!(snapshot_workspace_image_at(&workspace, &store, "chart.png").unwrap(), id);
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
+
+        // A new chart under the same name does not change the copy.
+        let newer: &[u8] = b"\x89PNG\r\n\x1a\nnewer-bytes";
+        fs::write(workspace.join("chart.png"), newer).unwrap();
+        assert_eq!(
+            load_image_snapshot_at(&store, &id).unwrap(),
+            format!("data:image/png;base64,{}", STANDARD.encode(PNG))
+        );
+        let id2 = snapshot_workspace_image_at(&workspace, &store, "chart.png").unwrap();
+        assert_ne!(id, id2);
+
+        // Prune keeps what is named and leaves other files alone.
+        fs::write(store.join("notes.txt"), b"keep me").unwrap();
+        assert_eq!(prune_image_snapshots_at(&store, std::slice::from_ref(&id2)).unwrap(), 1);
+        assert!(load_image_snapshot_at(&store, &id).is_err());
+        assert!(load_image_snapshot_at(&store, &id2).is_ok());
+        assert!(store.join("notes.txt").exists());
+        assert_eq!(prune_image_snapshots_at(&dir.join("missing"), &[]).unwrap(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_ids_are_checked() {
+        let dir = temp_dir("ids");
+        let store = dir.join("image-snapshots");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(dir.join("secret.png"), PNG).unwrap();
+        for bad in ["../secret.png", "secret.png", "", &format!("{}.png/..", "a".repeat(64)), &format!("{}.svg", "a".repeat(64)), &format!("{}.png", "A".repeat(64))] {
+            assert!(!valid_snapshot_id(bad), "{}", bad);
+            assert!(load_image_snapshot_at(&store, bad).is_err(), "{}", bad);
+        }
+        // A link in the store is not followed.
+        let id = format!("{}.png", "a".repeat(64));
+        std::os::unix::fs::symlink(dir.join("secret.png"), store.join(&id)).unwrap();
+        assert!(load_image_snapshot_at(&store, &id).is_err());
+        assert_eq!(prune_image_snapshots_at(&store, &[]).unwrap(), 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

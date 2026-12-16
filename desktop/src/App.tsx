@@ -8,6 +8,7 @@ import {
   normalizeTitle,
   deriveFallbackTitle,
   applyGeneratedTitle,
+  attachImages,
   bumpTitleRevision,
   titleRevision,
   groupConversations,
@@ -19,6 +20,7 @@ import { ConversationGroup } from "./ConversationGroup";
 import { modelSelector, type Model } from "./models";
 import { resolveSystemPrompt, suggestPrompts } from "./prompts";
 import { useConversations } from "./useConversations";
+import { snapshotImages } from "./imageSnapshots";
 import { SettingsDialog, PromptTab, type SettingsTab } from "./settings/SettingsDialog";
 import { GeneralTab } from "./settings/GeneralTab";
 import { ProvidersTab } from "./settings/ProvidersTab";
@@ -168,6 +170,8 @@ export default function App() {
   const startTimeRef = useRef<number>(0);
   const ttftRef = useRef<number | null>(null);
   const tokensRef = useRef<number>(0);
+  // Everything the current run has streamed: the answer's text when it ends.
+  const runTextRef = useRef("");
   const statusLogRef = useRef<StatusEntry[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -207,6 +211,7 @@ export default function App() {
         setHasFirstToken(true);
       }
       tokensRef.current += 1;
+      runTextRef.current += text;
       const targetId = processingConversationIdRef.current;
       if (!targetId) return;
       setConversations((prev) => {
@@ -280,6 +285,15 @@ export default function App() {
           return conv;
         });
       });
+      // Keep a copy of each chart the answer shows, so history still shows it
+      // after the agent writes a new file under the same name.
+      const answer = runTextRef.current;
+      if (answer) {
+        snapshotImages(answer).then((images) => {
+          if (Object.keys(images).length === 0) return;
+          setConversations((prev) => attachImages(prev, targetId, answer, images));
+        });
+      }
     });
 
     return () => {
@@ -467,6 +481,7 @@ export default function App() {
     startTimeRef.current = Date.now();
     ttftRef.current = null;
     tokensRef.current = 0;
+    runTextRef.current = "";
 
     let activeId = currentConversationId;
     let newConversations = [...conversations];

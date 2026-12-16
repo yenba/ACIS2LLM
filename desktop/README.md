@@ -56,6 +56,10 @@ your chosen provider.
 
 - **Chats** are kept in the app's own storage so the sidebar can show them.
 - **Logs** record the length of each message, not its text.
+- **Charts:** when an answer finishes, the app keeps a copy of each image it
+  shows in `image-snapshots`, so an old chat still shows its own chart after
+  the agent writes a new one with the same name. Copies that no saved chat
+  uses are deleted the next time the app starts.
 - **Transcripts:** the agent saves a transcript in
   `sidecar/pi-agent/sessions` only when `ACIS_DEBUG_SESSIONS=1` is set.
   Versions before 0.1.55 saved one for every chat request. Settings → Data

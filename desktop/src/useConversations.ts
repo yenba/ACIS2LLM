@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { loadStoredConversations, type Conversation } from "./chat-utils";
+import { pruneImageSnapshots } from "./imageSnapshots";
 
 /** Wait this long after the last change before saving conversations. */
 const SAVE_DEBOUNCE_MS = 750;
@@ -38,6 +39,11 @@ export function useConversations() {
     const timer = setTimeout(flushConversations, SAVE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [conversations]);
+
+  // Once per launch, before any new answer can add a copy.
+  useEffect(() => {
+    pruneImageSnapshots(initialConversations);
+  }, []);
 
   useEffect(() => {
     window.addEventListener("beforeunload", flushConversations);

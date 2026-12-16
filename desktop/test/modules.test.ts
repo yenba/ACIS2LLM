@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { formatCityName } from "../src/cities";
-import { formatConversationDate, groupConversations, type Conversation } from "../src/chat-utils";
+import {
+  attachImages,
+  formatConversationDate,
+  groupConversations,
+  loadStoredConversations,
+  snapshotIds,
+  type Conversation,
+} from "../src/chat-utils";
 import { modelSelector, providerLabel } from "../src/models";
 import { DEFAULT_CITIES, DEFAULT_SYSTEM_PROMPT, resolveSystemPrompt, suggestPrompts } from "../src/prompts";
 
@@ -96,5 +103,39 @@ describe("models", () => {
   test("providerLabel", () => {
     expect(providerLabel("openrouter")).toBe("OpenRouter");
     expect(providerLabel("mystery")).toBe("mystery");
+  });
+});
+
+describe("image copies in history", () => {
+  const id1 = `${"a".repeat(64)}.png`;
+  const id2 = `${"b".repeat(64)}.jpg`;
+  const conv = (messages: Conversation["messages"]): Conversation => ({ id: "c1", title: "t", updatedAt: 1, messages });
+
+  test("stored copies survive a reload; bad ids are dropped", () => {
+    const stored = JSON.stringify([{
+      id: "c1", title: "t", updatedAt: 1, messages: [
+        { role: "user", content: "q" },
+        { role: "bot", content: "see chart.png", images: { "chart.png": id1, "x.png": "../../etc/passwd", "": id2, "y.png": 5 } },
+      ],
+    }]);
+    const [loaded] = loadStoredConversations({ getItem: () => stored });
+    expect(loaded.messages[1].images).toEqual({ "chart.png": id1 });
+  });
+
+  test("attachImages sets copies on the matching last answer only", () => {
+    const before = [conv([{ role: "user", content: "q" }, { role: "bot", content: "answer" }])];
+    const after = attachImages(before, "c1", "answer", { "chart.png": id1 });
+    expect(after[0].messages[1].images).toEqual({ "chart.png": id1 });
+    // A different answer (regenerated meanwhile) or conversation is left alone.
+    expect(attachImages(before, "c1", "older answer", { "chart.png": id1 })).toEqual(before);
+    expect(attachImages(before, "other", "answer", { "chart.png": id1 })).toEqual(before);
+  });
+
+  test("snapshotIds lists each copy once", () => {
+    const convs = [
+      conv([{ role: "bot", content: "a", images: { "a.png": id1 } }, { role: "bot", content: "b", images: { "b.png": id1, "c.jpg": id2 } }]),
+      conv([{ role: "user", content: "q" }]),
+    ];
+    expect(snapshotIds(convs).sort()).toEqual([id1, id2]);
   });
 });

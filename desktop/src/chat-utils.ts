@@ -14,7 +14,48 @@ export type Message = {
     totalTime: number;
   };
   steps?: {text: string; time: number}[];
+  /**
+   * Image path in the answer -> id of the copy saved when the answer finished.
+   * History shows the copy, not whatever file is at that path today.
+   */
+  images?: Record<string, string>;
 };
+
+/** `<sha256>.<ext>`, as the image snapshot store names its files. */
+const SNAPSHOT_ID_RE = /^[0-9a-f]{64}\.(?:png|jpg|gif|webp)$/;
+
+export function isSnapshotId(id: unknown): id is string {
+  return typeof id === "string" && SNAPSHOT_ID_RE.test(id);
+}
+
+/** Every image copy the conversations use, once each. */
+export function snapshotIds(conversations: Conversation[]): string[] {
+  const ids = new Set<string>();
+  for (const c of conversations) {
+    for (const m of c.messages) {
+      for (const id of Object.values(m.images ?? {})) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+/**
+ * Record the image copies on the answer they belong to: the last message of
+ * the conversation, if it is still that answer.
+ */
+export function attachImages(
+  conversations: Conversation[],
+  conversationId: string,
+  content: string,
+  images: Record<string, string>,
+): Conversation[] {
+  return conversations.map((c) => {
+    if (c.id !== conversationId) return c;
+    const last = c.messages[c.messages.length - 1];
+    if (!last || last.role !== "bot" || last.content !== content) return c;
+    return { ...c, messages: [...c.messages.slice(0, -1), { ...last, images: { ...last.images, ...images } }] };
+  });
+}
 
 export const DEFAULT_CHAT_TITLE = "New Chat";
 
@@ -73,6 +114,12 @@ function sanitizeMessage(raw: unknown): Message | null {
       .filter((step) => typeof step.text === "string" && isFiniteNumber(step.time))
       .map((step) => ({ text: step.text as string, time: step.time as number }));
     if (steps.length > 0) message.steps = steps;
+  }
+  if (isRecord(raw.images)) {
+    const images = Object.fromEntries(
+      Object.entries(raw.images).filter(([path, id]) => path.length > 0 && isSnapshotId(id)),
+    ) as Record<string, string>;
+    if (Object.keys(images).length > 0) message.images = images;
   }
   return message;
 }
