@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-16
 
 Version 0.3.1 was never published to PyPI; its changes are part of this release.
 
