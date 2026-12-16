@@ -1,14 +1,14 @@
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { sep } from "node:path";
-import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createReadToolDefinition, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 
 /**
  * The SDK's `read` tool runs inside the sidecar, outside sandbox-exec, so it
  * could read any file the user can. This version only reads files whose real
  * path (symbolic links resolved) is inside one of `roots`.
  */
-export function createConfinedReadTool(cwd: string, roots: string[]) {
+export function createConfinedReadTool(cwd: string, roots: string[]): ToolDefinition {
   const canonicalRoots = Promise.all(
     roots.map(async (r) => {
       try {
@@ -51,6 +51,7 @@ export function createConfinedReadTool(cwd: string, roots: string[]) {
     }
   }
 
+  // Cast: customTools takes the schema-erased ToolDefinition.
   return createReadToolDefinition(cwd, {
     operations: {
       access: async (absolutePath) => {
@@ -59,7 +60,7 @@ export function createConfinedReadTool(cwd: string, roots: string[]) {
       readFile: (absolutePath) => readConfined(absolutePath),
       detectImageMimeType: async (absolutePath) => imageMimeType(await readConfined(absolutePath, 12)),
     },
-  });
+  }) as unknown as ToolDefinition;
 }
 
 export function imageMimeType(head: Uint8Array): string | null {

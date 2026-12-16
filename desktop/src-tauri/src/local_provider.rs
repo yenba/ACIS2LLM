@@ -8,6 +8,71 @@ use tauri::{AppHandle, Manager};
 
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Largest /models response read from a provider.
+const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Prefix of the error returned when the URL is not on this machine or the
+/// local network. The UI asks the user, then retries with allow_remote.
+pub const REMOTE_HOST_ERROR: &str = "REMOTE_HOST:";
+
+/// True for hosts on this machine or a private network: loopback, private
+/// and link-local addresses, CGNAT (Tailscale), single-label names and the
+/// usual local suffixes.
+fn is_local_host(url: &tauri::Url) -> bool {
+    use std::net::IpAddr;
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            let o = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || matches!(ip.to_ipv4_mapped(), Some(v4) if IpAddr::V4(v4).is_loopback() || v4.is_private())
+        }
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            !name.contains('.')
+                || [".localhost", ".local", ".lan", ".internal", ".home.arpa", ".ts.net"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        None => false,
+    }
+}
+
+/// Check the provider URL. Only http(s). A host off this machine or network
+/// needs the user's explicit OK, because every conversation goes there, in
+/// clear text when the scheme is http.
+fn check_provider_url(raw: &str, allow_remote: bool) -> Result<tauri::Url, String> {
+    let url = tauri::Url::parse(raw).map_err(|e| format!("Invalid URL: {}", e))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("Unsupported URL scheme: {} (use http or https)", other)),
+    }
+    if url.host().is_none() {
+        return Err("The URL has no host".to_string());
+    }
+    if !allow_remote && !is_local_host(&url) {
+        let note = if url.scheme() == "http" {
+            " over plain http, so it can be read on the way"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "{} {} is not on this computer or your local network. Every conversation will be sent there{}.",
+            REMOTE_HOST_ERROR,
+            url.host_str().unwrap_or_default(),
+            note
+        ));
+    }
+    Ok(url)
+}
+
 fn legacy_models_json_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
     PathBuf::from(home).join(".pi").join("agent").join("models.json")
@@ -147,15 +212,16 @@ fn get_local_provider_at(path: &Path) -> Result<Option<String>, String> {
         .map(|url| url.to_string()))
 }
 
-async fn set_local_provider_at(path: &Path, url: &str) -> Result<(), String> {
+async fn set_local_provider_at(path: &Path, url: &str, allow_remote: bool) -> Result<(), String> {
     if url.trim().is_empty() {
         return remove_local_provider_at(path);
     }
 
+    let base_url = url.trim().trim_end_matches('/').to_string();
+    check_provider_url(&base_url, allow_remote)?;
+
     let mut data = read_models_config(path)?;
     ensure_providers_object(&mut data)?;
-
-    let base_url = url.trim().trim_end_matches('/').to_string();
 
     // Fetch models from the OpenAI-compatible endpoint
     let client = Client::builder()
@@ -164,7 +230,7 @@ async fn set_local_provider_at(path: &Path, url: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
     let models_url = format!("{}/models", base_url);
 
-    let response = client.get(&models_url)
+    let mut response = client.get(&models_url)
         .send()
         .await
         .map_err(|e| format!("Failed to connect to local provider: {}", e))?;
@@ -173,8 +239,18 @@ async fn set_local_provider_at(path: &Path, url: &str) -> Result<(), String> {
         return Err(format!("Server returned error: {}", response.status()));
     }
 
-    let models_data: Value = response.json()
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
+        .map_err(|e| format!("Failed to read response: {}", e))?
+    {
+        if body.len() + chunk.len() > MAX_MODELS_RESPONSE_BYTES {
+            return Err("The model list response is too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let models_data: Value = serde_json::from_slice(&body)
         .map_err(|e| format!("Invalid JSON response: {}", e))?;
 
     let mut models_arr = Vec::new();
@@ -202,12 +278,12 @@ async fn set_local_provider_at(path: &Path, url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn set_local_provider(app: AppHandle, url: String) -> Result<(), String> {
+pub async fn set_local_provider(app: AppHandle, url: String, allow_remote: Option<bool>) -> Result<(), String> {
     let path = app_models_json_path(&app)?;
     if let Err(e) = migrate_legacy_local_provider(&path, &legacy_models_json_path()) {
         log::warn!("local_provider: migration failed: {}", e);
     }
-    set_local_provider_at(&path, &url).await
+    set_local_provider_at(&path, &url, allow_remote.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -222,6 +298,32 @@ pub async fn get_local_provider(app: AppHandle) -> Result<Option<String>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_url_rules() {
+        for ok in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080",
+            "http://192.168.1.20:1234/v1",
+            "http://10.0.0.5",
+            "http://100.101.1.2:11434",
+            "http://[::1]:8080",
+            "http://mac-studio:11434",
+            "http://box.local:1234",
+            "https://gpu.tailnet-abc.ts.net",
+        ] {
+            assert!(check_provider_url(ok, false).is_ok(), "{ok}");
+        }
+        for remote in ["https://api.example.com/v1", "http://8.8.8.8", "http://llm.example.org"] {
+            let err = check_provider_url(remote, false).unwrap_err();
+            assert!(err.starts_with(REMOTE_HOST_ERROR), "{remote}: {err}");
+            assert!(check_provider_url(remote, true).is_ok());
+        }
+        assert!(check_provider_url("http://8.8.8.8", false).unwrap_err().contains("plain http"));
+        for bad in ["file:///etc/passwd", "ftp://localhost", "not a url", "javascript:alert(1)"] {
+            assert!(check_provider_url(bad, true).is_err(), "{bad}");
+        }
+    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let id = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
