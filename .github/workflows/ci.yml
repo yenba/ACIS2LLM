@@ -60,6 +60,11 @@ jobs:
       - name: Install frontend
         run: npm ci
 
+      # The sidecar type check needs its own packages (bun-types).
+      - name: Install sidecar
+        working-directory: desktop/sidecar
+        run: bun install --frozen-lockfile
+
       - name: Type-check
         run: |
           npx tsc --noEmit -p .
