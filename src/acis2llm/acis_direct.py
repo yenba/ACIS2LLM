@@ -56,7 +56,7 @@ def get_yearly_station_data(station, start_date, end_date):
         "output": "json",
     }
     # No timeout, like xmacis2py's own request, so a slow ACIS is not cut short.
-    response = requests.post(ACIS_STN_DATA_URL, json=body)  # noqa: S113
+    response = requests.post(ACIS_STN_DATA_URL, json=body)
     response.raise_for_status()
     data = response.json()
     if "error" in data:
