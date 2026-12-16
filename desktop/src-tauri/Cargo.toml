@@ -1,6 +1,6 @@
 [package]
 name = "acis-chat"
-version = "0.1.56"
+version = "0.1.57"
 description = "ACIS Chat: ask questions about US historical weather data"
 authors = ["yenba"]
 edition = "2021"
