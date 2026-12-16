@@ -26,7 +26,7 @@ Or for one-off scripts without managing a venv:
 uv run --with xmacis2py --with acis2llm python your_script.py
 ```
 
-Requires Python 3.10+ and network access to `data.rcc-acis.org`, `geocoding.geo.census.gov`, and `api.zippopotam.us`. No API keys.
+Requires Python 3.11+ and network access to `data.rcc-acis.org`, `geocoding.geo.census.gov`, and `api.zippopotam.us`. No API keys.
 
 ---
 
@@ -80,7 +80,8 @@ result = acis2llm.seasonal_summary(
     season="winter",
     aggregation="sum",
 )
-top5 = sorted(result["table"], key=lambda r: r["value"] or 0, reverse=True)[:5]
+rows = [r for r in result["table"] if r["value"] is not None]  # skip years with no data
+top5 = sorted(rows, key=lambda r: r["value"], reverse=True)[:5]
 
 # 5. Threshold frequency — "100°F+ days each summer at Phoenix"
 result = acis2llm.frequency_of_occurrence(
@@ -119,9 +120,19 @@ For the full API surface see [`skills/acis-weather/references/acis2llm-api.md`](
 ## Development
 
 ```bash
-uv sync --extra dev
+uv sync --locked --extra dev
 uv run pytest
 ```
+
+Tests never touch the network: a fixture blocks sockets, so mock ACIS, Census and Zippopotam calls.
+
+After a release is on PyPI, run `scripts/lock-skill-requirements.sh` to refresh the skill's pinned, hash-checked package list (`skills/acis-weather/requirements.txt`).
+
+---
+
+## Desktop app
+
+[`desktop/`](desktop/) holds **ACIS Chat**, a personal macOS app that runs the skill through an embedded agent with a sandboxed shell. It is built for Apple Silicon only and is not distributed. See [`desktop/README.md`](desktop/README.md) for how to build it and what its sandbox does and does not protect.
 
 ---
 
@@ -129,7 +140,9 @@ uv run pytest
 
 We improve `acis-weather` by driving real LLM agents through real weather queries and capturing what breaks. After a session that exercised the skill, paste the contents of [`docs/field-reports/DEBRIEF-PROMPT.md`](docs/field-reports/DEBRIEF-PROMPT.md) into the same chat. The agent will self-debrief and write either a one-line entry to [`docs/field-reports/log.md`](docs/field-reports/log.md) or a full structured report file alongside it. Works in any host (Claude Code, opencode, Gemini CLI, pi, etc.) — it's just a pasteable prompt.
 
-The agent never edits the skill or the library; reports are triage input. To act on a report, either fix it directly or kick off a spec under [`docs/superpowers/specs/`](docs/superpowers/specs/), then rename the report file with a `RESOLVED-` prefix to keep the historical trail.
+The agent never edits the skill or the library; reports are untrusted triage input (see [`docs/field-reports/README.md`](docs/field-reports/README.md)). To act on a report, check it against the code, fix it or write a spec under [`docs/specs/`](docs/specs/), then rename the report file with a `RESOLVED-` prefix to keep the historical trail.
+
+[`tools/stress_test.py`](tools/stress_test.py) generates those reports in bulk. It is not a standalone script: it runs inside an agent eval host that provides `completion`, `agent`, `parallel`, `read`, `write`, `phase` and `log` as globals.
 
 ---
 
@@ -144,10 +157,13 @@ The agent never edits the skill or the library; reports are triage input. To act
 │   └── multi_station.py        fetch_stations (comma + plus syntax)
 ├── skills/acis-weather/
 │   ├── SKILL.md                agent-facing playbook (agentskills.io v1)
+│   ├── requirements.txt        pinned, hash-checked packages for the skill
 │   └── references/             vendored xmACIS2Py docs + recipes + API ref
-└── tests/
-    ├── test_composites.py
-    └── test_multi_station.py
+├── tests/                      pytest suite; tests/data/ holds a KNYC fixture
+├── desktop/                    ACIS Chat macOS app (Tauri + Bun sidecar)
+├── scripts/                    maintenance scripts (skill requirements lock)
+├── tools/                      stress-test harness (needs an agent eval host)
+└── docs/                       specs, plans, reviews, field reports (untrusted)
 ```
 
 ---

@@ -17,24 +17,26 @@ import acis2llm
 
 ## Station discovery — `acis2llm.geocoding`
 
-### `find_best_station(location)`
+### `find_best_station(location, prioritize_distance=False)`
 
 ```python
-acis2llm.find_best_station(location: str) -> dict
+acis2llm.find_best_station(location: str, prioritize_distance: bool = False) -> dict
 ```
 
-Resolve a free-form location to the ACIS station with the longest, most-recent record nearby. Tries, in order:
+Resolve a free-form location to the ACIS station with the longest, most-recent record nearby. `prioritize_distance=True` makes distance count 100× more, for "the closest station" questions. Tries, in order:
 
-1. Direct ACIS StnMeta lookup if `location` looks like a station ID (4-letter ICAO or 5-digit COOP).
-2. Geocode via Zippopotam (5-digit ZIP) or US Census (full street address). Plain `"City, State"` strings will **not** resolve — convert to a ZIP first.
-3. ACIS bbox search (~0.5° around the geocoded point), scored by:
+1. Direct ACIS StnMeta lookup if `location` is a 4-letter airport code (any case, e.g. `"KNYC"` or `"knyc"`).
+2. A 5-digit string is treated as a **ZIP first** (Zippopotam). Only if Zippopotam does not know it is it tried as a 5-digit **WBAN** station number (WBAN, not COOP: COOP IDs are 6 digits). Some ZIPs equal a WBAN number elsewhere, so the ZIP reading wins.
+3. Otherwise geocode via US Census (full street address). Plain `"City, State"` strings will **not** resolve — convert to a ZIP first.
+4. ACIS bbox search (~0.5° around the geocoded point), scored by:
    - Active record (latest year ≥ current − 1): **+1000**
    - State match with geocoded address: **+2000**
    - Earlier start year: **−1 per year after 1800**
-   - Distance: **−200 per degree**
+   - Distance: **−200 per 69 miles** (great-circle distance; about −200 per degree of latitude)
+   - Stations with no ACIS ID are skipped.
 
    The single highest-scoring station wins. With these weights, distance can outweigh record length when stations are tightly clustered: e.g. for ZIP 85001 (Phoenix), KLUF (Luke AFB, dist 0.16°, 1951–) beats KPHX (Sky Harbor, dist 0.44°, 1933–) by ~40 points despite KPHX having an 18-year-longer record.
-4. Backfill: if a co-located station within ~10mi has an earlier start, the returned `station_id` is a `+`-joined spec like `"KLUF+025282"`. Pass that string straight to `acis2llm.fetch_stations` to get the combined record.
+5. Backfill: co-located stations within 10 miles of the winner whose records start earlier are chained, newest first, into a `+`-joined spec like `"KLUF+025282"` or `"A+B+C"`. Pass that string straight to `acis2llm.fetch_stations` (or any composite) to get the combined record.
 
 **Returns** — dict with:
 
@@ -84,7 +86,9 @@ One DataFrame for one or many stations. `spec` is a station-spec string:
 `**kwargs` are forwarded to the underlying xmACIS2Py call. Common ones:
 `start_date`, `end_date`, `from_when`, `time_delta`, `to_csv`, `return_pandas_df`.
 
-Returns an empty DataFrame on total failure (network down, no rows). Per-station errors during aggregation are silently skipped — surviving stations are still returned.
+A failed station (unknown ID, network down, no rows) does not raise: it is left out and listed in `df.attrs["failed_stations"]` as `{"station", "reason"}` dicts, and a warning is logged. If every station fails, the DataFrame is empty and that list says why. A wrong keyword argument raises `TypeError`.
+
+For a backfill spec, a failed primary station is logged as a warning: the result then holds the fallback stations only.
 
 ---
 
@@ -101,13 +105,17 @@ Each composite fetches its own data window and returns a structured dict:
 
 `frequency_of_occurrence` and `monthly_threshold_counts` additionally include `count`, `total_years`, and `percentage` fields.
 
-All composites take a `parameter` argument (matching the keyword used by `xmacis2py.analysis.*`). It accepts either a short code (`"tmax"`, `"prcp"`, `"snow"`, …) or a full xmACIS2Py column name (`"Maximum Temperature"`); short codes are translated via `acis2llm.VARIABLE_COLUMN_MAP`.
+All composites take a `parameter` argument (matching the keyword used by `xmacis2py.analysis.*`; `variable=` works too). It accepts either a short code (`"tmax"`, `"prcp"`, `"snow"`, …) or a full xmACIS2Py column name (`"Maximum Temperature"`), in any case; short codes are translated via `acis2llm.VARIABLE_COLUMN_MAP`. An unknown name raises `ValueError`.
+
+**Station specs:** composites take one station (`"KNYC"`) or a backfill spec (`"KNYC+OLDER"`). Comma lists (`"KNYC,KJFK"`) raise `ValueError`, because their rows would be added together as if they were one place; call the composite once per station instead.
+
+**No data:** when the fetch fails or the station's start year cannot be looked up, `frequency_of_occurrence` and `monthly_threshold_counts` return `{"error": "..."}`; the table composites return `{"table": [], "summary": "<why>"}`. Requests past today are cut off at today.
 
 ### `seasonal_summary(station, parameter, season, ...)`
 
 ```python
 acis2llm.seasonal_summary(
-    station,                    # str — accepts the same specs as fetch_stations
+    station,                    # str — one station or a "+" backfill spec
     parameter,                  # short code or full xmACIS2Py column name
     season,                     # 'winter' | 'spring' | 'summer' | 'fall' | 'autumn'
     start_year=None,            # default: station's earliest year on record
@@ -128,7 +136,7 @@ acis2llm.monthly_totals_by_year(
 )
 ```
 
-Aggregates `parameter` for one calendar month across many years. e.g. April snowfall in NYC every year on record.
+Aggregates `parameter` for one calendar month across many years. e.g. April snowfall in NYC every year on record. Each row has a `partial` flag: `True` when that year has fewer observations than days in the month (for example the current, unfinished month).
 
 ### `frequency_of_occurrence(station, parameter, threshold, comparison, ...)`
 
@@ -142,7 +150,7 @@ acis2llm.frequency_of_occurrence(
 )
 ```
 
-How often (across years) the daily value meets a threshold during a given month or season. Years with > 10% missing data in the target window are dropped.
+How often (across years) the daily value meets a threshold during a given month or season. Years with > 10% missing data in the target window, or fewer than 20 observed days per month (such as the current, unfinished month), are dropped.
 
 Returned dict adds `count` (years where it happened at all), `total_years`, and `percentage`. Per-row keys: `year`, `days_met` (the count of days the threshold was met that year — sort by this to find the most-extreme year), `mean_value`, `extreme_value` (the most-extreme **observed value** that year, e.g. coldest temp; not a count), `met_condition`.
 
@@ -154,19 +162,22 @@ Same signature and return shape as `frequency_of_occurrence` — a thin alias em
 
 ```python
 acis2llm.calendar_date_records(
-    station,                    # str — accepts the same specs as fetch_stations
-    month,                      # int 1-12
-    day,                        # int 1-31
+    station,                    # str — one station or a "+" backfill spec
+    month,                      # int 1-12 or a name ("July", "jul")
+    day,                        # int, must exist in that month (Feb 29 allowed)
     parameter,                  # short code or full xmACIS2Py column name
     n=5,                        # number of top entries to return
     start_year=None,            # default: station's earliest year on record
     end_year=None,              # default: current year
+    ascending=False,            # True ranks lowest first (coldest, driest)
 )
 ```
 
-Rank a specific calendar date (e.g. June 9) across all years on record. Fetches the station's full record, filters to the matching month+day, and ranks by the parameter value.
+Rank a specific calendar date (e.g. June 9) across all years on record. Fetches the station's record, filters to the matching month+day within `start_year`–`end_year`, and ranks by the parameter value. Tied values share the best rank (two years tied for the record are both rank 1). An impossible date (Feb 30) raises `ValueError`.
 
 Handles Feb 29 naturally — non-leap years simply have no matching rows.
+
+`current_year` is `end_year` when that is in the past, else this year. Month names, `ascending` and tie ranks are new in 0.4.0.
 
 Returns:
 
@@ -174,7 +185,7 @@ Returns:
 {
     'current_year': int,
     'current_value': float | None,    # this year's value, or None if not yet observed
-    'current_rank': int | None,       # 1 = highest; None if no current data
+    'current_rank': int | None,       # 1 = most extreme; None if no current data
     'is_record': bool,                # True if current_rank == 1
     'top_n': [
         {'rank': 1, 'year': int, 'value': float},
@@ -182,6 +193,7 @@ Returns:
     ],
     'total_years': int,               # years with non-null data for this date
     'summary': str,                   # one-line headline
+    'error': str,                     # only when no data could be fetched
 }
 ```
 
