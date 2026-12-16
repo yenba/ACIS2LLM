@@ -305,13 +305,10 @@ class TestFindBestStationWaterfall:
         args, kwargs = mock_post.call_args
         assert kwargs["json"]["sids"] == "KNYC"
 
-    @patch("acis2llm.geocoding.geocode_census")
+    @patch("acis2llm.geocoding._geocode_zip")
     @patch("acis2llm.geocoding.requests.post")
     def test_phase2_zip_code_centroid(self, mock_post, mock_geocode, current_year):
-        """Phase 2: ZIP code → centroid → bbox search."""
-        mock_phase1 = MagicMock(); mock_phase1.status_code = 200
-        mock_phase1.json.return_value = {"meta": []}
-
+        """Phase 2: ZIP code → centroid → bbox search, with no direct-ID lookup."""
         mock_phase4 = MagicMock(); mock_phase4.status_code = 200
         mock_phase4.json.return_value = {
             "meta": [
@@ -325,9 +322,9 @@ class TestFindBestStationWaterfall:
             ]
         }
 
-        mock_post.side_effect = [mock_phase1, mock_phase4]
+        mock_post.side_effect = [mock_phase4]
         mock_geocode.return_value = {
-            "lat": 26.6, "lon": -81.8, "display_name": "33901, Fort Myers, FL",
+            "lat": 26.6, "lon": -81.8, "display_name": "Fort Myers, FL 33901",
         }
 
         result = find_best_station("33901")
@@ -379,7 +376,7 @@ class TestFindBestStationWaterfall:
                 },
                 {
                     "name": "OLDEST INACTIVE", "state": "XX", "sids": ["DEAD 1"],
-                    "ll": [-100.2, 40.2],
+                    "ll": [-100.4, 40.4],
                     "valid_daterange": [["1890-01-01", "2010-12-31"]],
                 },
             ]
@@ -400,9 +397,10 @@ class TestFindBestStationWaterfall:
         assert "error" in result
         assert "Could not resolve" in result["error"] and "Middle of Nowhere" in result["error"]
 
+    @patch("acis2llm.geocoding._geocode_zip", return_value=None)
     @patch("acis2llm.geocoding.geocode_census")
     @patch("acis2llm.geocoding.requests.post")
-    def test_phase1_skips_non_us_station(self, mock_post, mock_geocode, current_year):
+    def test_phase1_skips_non_us_station(self, mock_post, mock_geocode, _zip, current_year):
         """A 5-digit ID that resolves to a non-US station should fall through to geocoding."""
         mock_phase1 = MagicMock(); mock_phase1.status_code = 200
         mock_phase1.json.return_value = {
@@ -500,9 +498,14 @@ class TestCalendarDateRecords:
         assert result["total_years"] < total_years_in_data
         assert result["total_years"] > 0  # some leap years exist in 1990-2025
 
+    def test_impossible_date_raises(self, monkeypatch, nyc_df):
+        _patch_fetch(monkeypatch, nyc_df)
+        with pytest.raises(ValueError, match="no day 30"):
+            calendar_date_records("KNYC", 2, 30, "tmax")
+
     def test_no_data_date(self, monkeypatch, nyc_df):
         _patch_fetch(monkeypatch, nyc_df)
-        result = calendar_date_records("KNYC", 2, 30, "tmax")
+        result = calendar_date_records("KNYC", 7, 4, "tmax", start_year=1800, end_year=1801)
         assert result["current_value"] is None
         assert result["current_rank"] is None
         assert result["is_record"] is False
