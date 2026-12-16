@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseArgs } from "../src/cli";
+import { parseArgs, parseStdinEnvelope } from "../src/cli";
 
 describe("parseArgs", () => {
   test("parses json chat invocation", () => {
@@ -9,6 +9,7 @@ describe("parseArgs", () => {
       mode: "json",
       listModels: false,
       promptStdin: false,
+      stdinJson: false,
     });
   });
 
@@ -40,5 +41,27 @@ describe("parseArgs", () => {
 
   test("rejects unknown mode values", () => {
     expect(() => parseArgs(["--mode", "bogus"])).toThrow("invalid --mode value: bogus");
+  });
+
+  test("parses --stdin-json", () => {
+    expect(parseArgs(["--stdin-json", "--list-models"]).stdinJson).toBe(true);
+  });
+});
+
+describe("parseStdinEnvelope", () => {
+  test("keeps only known key variables and string fields", () => {
+    const env = parseStdinEnvelope(
+      JSON.stringify({
+        keys: { ANTHROPIC_API_KEY: "a", PATH: "/evil", OPENAI_API_KEY: 5, OPENROUTER_API_KEY: "" },
+        prompt: "hi",
+        systemPrompt: "be brief",
+      }),
+    );
+    expect(env).toEqual({ keys: { ANTHROPIC_API_KEY: "a" }, prompt: "hi", systemPrompt: "be brief" });
+  });
+
+  test("rejects bad JSON and non-objects", () => {
+    expect(() => parseStdinEnvelope("nope")).toThrow("not valid JSON");
+    expect(() => parseStdinEnvelope("[1]")).toThrow("expected a JSON object");
   });
 });

@@ -1,6 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { buildProfile } from "./sandbox";
 
 function writeFileAtomic(path: string, data: string | Uint8Array): void {
@@ -30,12 +38,27 @@ export interface SidecarEnv {
   workspaceDir: string;
   dataDir: string;
   agentDir: string;
+  skillsDir: string;
   profilePath: string;
   bashEnv: Record<string, string>;
 }
 
+/** Directory holding the `uv` binary the sandboxed shell will run, if any. */
+function findUvDir(path: string): string | undefined {
+  const bundled = process.env.ACIS_UV_DIR;
+  if (bundled) return bundled;
+  const found = Bun.which("uv", { PATH: path });
+  if (!found) return undefined;
+  try {
+    return dirname(realpathSync(found));
+  } catch {
+    return dirname(found);
+  }
+}
+
 export function initEnv(): SidecarEnv {
-  const fallback = join(homedir(), ".acis-sidecar");
+  const home = process.env.HOME || homedir();
+  const fallback = join(home, ".acis-sidecar");
   const workspaceDir = process.env.ACIS_WORKSPACE_DIR || join(fallback, "workspace");
   const dataDir = process.env.ACIS_DATA_DIR || join(fallback, "data");
   const agentDir = join(dataDir, "pi-agent");
@@ -50,18 +73,41 @@ export function initEnv(): SidecarEnv {
     copySkillTree(skillSrc, join(skillsDir, "acis-weather"));
   }
 
-  const profilePath = join(dataDir, "sandbox.sb");
-  writeFileAtomic(profilePath, buildProfile([workspaceDir, dataDir, process.env.TMPDIR || tmpdir()]));
+  // Only these directories are writable from the sandboxed shell. The profile
+  // itself, pi-agent/ (auth, models.json, skills, sessions) and the rest of
+  // dataDir stay read-only to it, so a command cannot loosen its own sandbox
+  // or plant config that later runs trust.
+  const uvCache = join(dataDir, "uv-cache");
+  const uvPython = join(dataDir, "uv-python");
+  const mplCache = join(dataDir, "matplotlib-cache");
+  const tmp = join(dataDir, "tmp");
+  for (const d of [uvCache, uvPython, mplCache, tmp]) {
+    mkdirSync(d, { recursive: true });
+  }
 
-  const uvDir = process.env.ACIS_UV_DIR;
   const basePath = process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin";
+  const uvDir = findUvDir(basePath);
+  const readable = [skillsDir, ...(uvDir ? [uvDir] : [])];
+
+  const profilePath = join(dataDir, "sandbox.sb");
+  writeFileAtomic(
+    profilePath,
+    buildProfile({
+      writable: [workspaceDir, uvCache, uvPython, mplCache, tmp],
+      readable,
+      home,
+    }),
+  );
+
+  const requirements = join(skillsDir, "acis-weather", "requirements.txt");
   const bashEnv: Record<string, string> = {
-    HOME: homedir(),
-    TMPDIR: process.env.TMPDIR || tmpdir(),
+    HOME: home,
+    TMPDIR: tmp,
     PATH: uvDir ? `${uvDir}:${basePath}` : basePath,
-    UV_CACHE_DIR: join(dataDir, "uv-cache"),
-    UV_PYTHON_INSTALL_DIR: join(dataDir, "uv-python"),
-    MPLCONFIGDIR: join(dataDir, "matplotlib-cache"),
+    UV_CACHE_DIR: uvCache,
+    UV_PYTHON_INSTALL_DIR: uvPython,
+    MPLCONFIGDIR: mplCache,
+    ...(existsSync(requirements) ? { ACIS_REQUIREMENTS: requirements } : {}),
   };
-  return { workspaceDir, dataDir, agentDir, profilePath, bashEnv };
+  return { workspaceDir, dataDir, agentDir, skillsDir, profilePath, bashEnv };
 }

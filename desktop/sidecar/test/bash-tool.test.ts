@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSandboxedBash } from "../src/bash-tool";
+import { clampTimeoutMs, createSandboxedBash, MAX_TIMEOUT_MS } from "../src/bash-tool";
 import { buildProfile } from "../src/sandbox";
 
 const dirs: string[] = [];
@@ -12,10 +12,12 @@ afterEach(() => {
 });
 
 function makeTool() {
-  const ws = mkdtempSync(join(tmpdir(), "sbx-bash-"));
-  dirs.push(ws);
-  const profilePath = join(ws, "profile.sb");
-  writeFileSync(profilePath, buildProfile([ws]));
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "sbx-bash-")));
+  dirs.push(base);
+  const ws = join(base, "ws");
+  mkdirSync(ws);
+  const profilePath = join(base, "profile.sb");
+  writeFileSync(profilePath, buildProfile({ writable: [ws], readable: [], home: "/nonexistent-home" }));
   const env = {
     HOME: process.env.HOME ?? "/tmp",
     TMPDIR: process.env.TMPDIR || tmpdir(),
@@ -65,5 +67,30 @@ describe("sandboxed bash tool", () => {
     const elapsed = Date.now() - started;
     expect(outputText(result)).toContain("done");
     expect(elapsed).toBeLessThan(1500);
+  });
+
+  test("says when a command was killed for time", async () => {
+    const tool = makeTool();
+    const text = outputText(await runBash(tool, { command: "sleep 5", timeout: 0.2 }));
+    expect(text).toContain("[timed out after 0.2 s");
+  });
+
+  test("keeps stderr when the command succeeds", async () => {
+    const tool = makeTool();
+    const text = outputText(await runBash(tool, { command: "echo ok; echo careful >&2" }));
+    expect(text).toContain("ok");
+    expect(text).toContain("[stderr]");
+    expect(text).toContain("careful");
+    expect(text).not.toContain("[exit code");
+  });
+});
+
+describe("clampTimeoutMs", () => {
+  test("defaults, converts and caps", () => {
+    expect(clampTimeoutMs(undefined)).toBe(120_000);
+    expect(clampTimeoutMs(-1)).toBe(120_000);
+    expect(clampTimeoutMs(Number.NaN)).toBe(120_000);
+    expect(clampTimeoutMs(30)).toBe(30_000);
+    expect(clampTimeoutMs(10 * 3600)).toBe(MAX_TIMEOUT_MS);
   });
 });

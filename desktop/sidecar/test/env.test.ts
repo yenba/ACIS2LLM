@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { initEnv } from "../src/env";
 
 const saved: Record<string, string | undefined> = {};
-const KEYS = ["ACIS_WORKSPACE_DIR", "ACIS_DATA_DIR", "ACIS_UV_DIR", "ACIS_SKILL_DIR"];
+const KEYS = ["ACIS_WORKSPACE_DIR", "ACIS_DATA_DIR", "ACIS_UV_DIR", "ACIS_SKILL_DIR", "HOME"];
 
 function setEnv(vars: Record<string, string>) {
   for (const k of KEYS) {
@@ -44,13 +44,28 @@ describe("initEnv", () => {
     expect(readFileSync(env.profilePath, "utf8")).toContain("(deny file-write*)");
     expect(env.bashEnv.PATH!.startsWith(uvDir)).toBe(true);
     expect(env.bashEnv.UV_CACHE_DIR).toBe(join(env.dataDir, "uv-cache"));
+    expect(env.bashEnv.TMPDIR).toBe(join(env.dataDir, "tmp"));
+    // The profile and agent config sit outside every writable path.
+    const profile = readFileSync(env.profilePath, "utf8");
+    const writeBlock = profile.slice(profile.indexOf("(allow file-write*"), profile.indexOf("(deny file-read-data"));
+    expect(writeBlock).toContain("/ws");
+    expect(writeBlock).toContain("/uv-cache");
+    expect(writeBlock).not.toContain(`/data"`);
+    expect(writeBlock).not.toContain("pi-agent");
     rmSync(base, { recursive: true, force: true });
   });
 
   test("works without optional env vars", () => {
-    setEnv({});
-    const env = initEnv();
-    expect(env.workspaceDir).toContain(".acis-sidecar");
-    expect(existsSync(env.profilePath)).toBe(true);
+    // Point HOME at a temp dir so the test never touches the real ~/.acis-sidecar.
+    const home = mkdtempSync(join(tmpdir(), "acis-home-"));
+    setEnv({ HOME: home });
+    try {
+      const env = initEnv();
+      expect(env.workspaceDir).toContain(".acis-sidecar");
+      expect(env.workspaceDir.startsWith(home)).toBe(true);
+      expect(existsSync(env.profilePath)).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });
