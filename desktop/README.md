@@ -51,3 +51,13 @@ Model-written shell commands run under a macOS Seatbelt profile
 The sandbox does not protect against a model that answers wrongly or quotes
 untrusted text from web data, and it does not limit what the model sends to
 your chosen provider.
+
+## What stays on disk
+
+- **Chats** are kept in the app's own storage so the sidebar can show them.
+- **Logs** record the length of each message, not its text.
+- **Transcripts:** the agent saves a transcript in
+  `sidecar/pi-agent/sessions` only when `ACIS_DEBUG_SESSIONS=1` is set.
+  Versions before 0.1.55 saved one for every chat request. Settings → Data
+  shows how many there are and can delete those older than a number of days
+  you choose. This is off unless you turn it on.
