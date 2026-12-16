@@ -622,7 +622,10 @@ pub fn run() {
             keys::get_api_key_status,
             local_provider::set_local_provider,
             local_provider::get_local_provider,
-            workspace_images::load_workspace_image
+            workspace_images::load_workspace_image,
+            workspace_images::snapshot_workspace_image,
+            workspace_images::load_image_snapshot,
+            workspace_images::prune_image_snapshots
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

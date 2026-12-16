@@ -10,11 +10,5 @@ Open issues that need a human decision, external evidence, or a larger design ch
   900 KB for a long record. Month and season composites still fetch every day
   between the first and last month: ACIS `StnData` ignores `groupby`, and one
   request per year is slower and puts more load on ACIS than one large request.
-- **BUG-18, history images.** Inline images now show an "Image not found" note
-  with a retry button, and images load only after the message finishes streaming,
-  so a chart written during the run is there. A message still shows
-  whatever file is at its path today. Storing a copy or the file's modification
-  time per message needs a storage design for conversation history.
-- **Skill requirements after release.** `skills/acis-weather/requirements.txt`
-  pins acis2llm 0.3.0, the newest version on PyPI. After 0.4.0 is published,
-  run `scripts/lock-skill-requirements.sh` and commit the result.
+- **BUG-18, older history images.** Answers from before the image copies were
+  added have no copy, so they still show whatever file is at the path today.

@@ -43,6 +43,7 @@ export const ChatMessage = memo(function ChatMessage({ msg, streaming, onRegener
         {msg.role === "bot" ? (
           <BotMessageBody
             content={msg.content}
+            images={msg.images}
             streaming={streaming}
           />
         ) : (
