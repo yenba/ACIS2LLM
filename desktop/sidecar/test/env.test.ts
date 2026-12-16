@@ -44,6 +44,8 @@ describe("initEnv", () => {
     expect(readFileSync(env.profilePath, "utf8")).toContain("(deny file-write*)");
     expect(env.bashEnv.PATH!.startsWith(uvDir)).toBe(true);
     expect(env.bashEnv.UV_CACHE_DIR).toBe(join(env.dataDir, "uv-cache"));
+    expect(env.bashEnv.UV_MANAGED_PYTHON).toBe("1");
+    expect(env.bashEnv.UV_PYTHON).toBe(">=3.11");
     expect(env.bashEnv.TMPDIR).toBe(join(env.dataDir, "tmp"));
     // The profile and agent config sit outside every writable path.
     const profile = readFileSync(env.profilePath, "utf8");
