@@ -208,3 +208,27 @@ export function loadStoredConversations(
     return [];
   }
 }
+
+/** localStorage key for "delete transcripts older than N days"; absent means off. */
+export const TRANSCRIPT_DAYS_KEY = "omp-transcript-max-days";
+const U32_MAX = 4294967295;
+
+/** A whole number of days, 1 or more, that fits the Rust command's u32. Else null. */
+export function parseTranscriptDays(raw: string | null | undefined): number | null {
+  if (typeof raw !== "string" || !/^\s*\d+\s*$/.test(raw)) return null;
+  const n = Number(raw.trim());
+  return n >= 1 && n <= U32_MAX ? n : null;
+}
+
+/** File size for people: 0 B, 812 B, 4.7 MB. */
+export function formatBytes(bytes: number): string {
+  if (!(bytes > 0)) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit]}`;
+}

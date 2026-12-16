@@ -12,6 +12,9 @@ import {
   applyGeneratedTitle,
   bumpTitleRevision,
   titleRevision,
+  formatBytes,
+  parseTranscriptDays,
+  TRANSCRIPT_DAYS_KEY,
   type Conversation,
   type TitleRevisions,
 } from "./chat-utils";
@@ -320,8 +323,65 @@ export default function App() {
     }
   };
 
+  // Saved transcripts (pi-agent/sessions). Deleting old ones is off unless
+  // the user sets a number of days.
+  const [transcriptDays, setTranscriptDays] = useState<number | null>(() => parseTranscriptDays(localStorage.getItem(TRANSCRIPT_DAYS_KEY)));
+  const [transcriptDaysInput, setTranscriptDaysInput] = useState<string>(() => localStorage.getItem(TRANSCRIPT_DAYS_KEY) ?? "");
+  const [transcriptSummary, setTranscriptSummary] = useState<{ count: number; bytes: number } | null>(null);
+  const [transcriptStatus, setTranscriptStatus] = useState<{ type: 'error' | 'success', text: string } | null>(null);
+
+  const loadTranscriptSummary = async () => {
+    try {
+      setTranscriptSummary(await invoke<{ count: number; bytes: number }>("get_transcript_summary"));
+    } catch (e) {
+      console.error("get_transcript_summary failed", e);
+    }
+  };
+
+  const pruneTranscripts = async (maxDays: number) => {
+    const report = await invoke<{ deleted: number; kept: number }>("prune_transcripts", { maxDays });
+    return report;
+  };
+
+  /** Turn the setting on or off, or change its days. Runs a prune at once when on. */
+  const applyTranscriptSetting = async (enabled: boolean, rawDays: string) => {
+    if (!enabled) {
+      localStorage.removeItem(TRANSCRIPT_DAYS_KEY);
+      setTranscriptDays(null);
+      setTranscriptStatus(null);
+      return;
+    }
+    const days = parseTranscriptDays(rawDays);
+    if (days === null) {
+      setTranscriptStatus({ type: 'error', text: "Enter a whole number of days, 1 or more." });
+      return;
+    }
+    localStorage.setItem(TRANSCRIPT_DAYS_KEY, String(days));
+    setTranscriptDays(days);
+    setTranscriptDaysInput(String(days));
+    try {
+      const report = await pruneTranscripts(days);
+      setTranscriptStatus({ type: 'success', text: `Deleted ${report.deleted} transcript${report.deleted === 1 ? "" : "s"} older than ${days} day${days === 1 ? "" : "s"}.` });
+    } catch (e) {
+      setTranscriptStatus({ type: 'error', text: String(e) });
+    }
+    loadTranscriptSummary();
+  };
+
+  // Once per launch, when the setting is on
   useEffect(() => {
-    if (isSettingsOpen && activeSettingsTab === 'data') loadAgentNotes();
+    const days = parseTranscriptDays(localStorage.getItem(TRANSCRIPT_DAYS_KEY));
+    if (days === null) return;
+    pruneTranscripts(days)
+      .then((r) => { if (r.deleted) console.info(`Deleted ${r.deleted} old transcripts`); })
+      .catch((e) => console.error("prune_transcripts failed", e));
+  }, []);
+
+  useEffect(() => {
+    if (isSettingsOpen && activeSettingsTab === 'data') {
+      loadAgentNotes();
+      loadTranscriptSummary();
+    }
   }, [isSettingsOpen, activeSettingsTab]);
   const [favoriteCities, setFavoriteCities] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem("favoriteCities") || "[]"); } catch { return []; }
@@ -1608,6 +1668,47 @@ export default function App() {
                             </button>
                           )}
                         </div>
+                      </div>
+                      <div className="pt-4 border-t border-border">
+                        <h4 className="font-medium text-sm">Saved Transcripts</h4>
+                        <p className="text-xs text-muted-foreground mt-1 mb-3">
+                          Versions before 0.1.55 saved a full transcript of every chat request, addresses included. This version saves them only when debugging (ACIS_DEBUG_SESSIONS=1).
+                        </p>
+                        <p className="text-sm mb-3">
+                          {transcriptSummary === null
+                            ? "Counting…"
+                            : `${transcriptSummary.count} transcript${transcriptSummary.count === 1 ? "" : "s"}, ${formatBytes(transcriptSummary.bytes)} on disk.`}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 text-sm">
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={transcriptDays !== null}
+                              onChange={(e) => applyTranscriptSetting(e.target.checked, transcriptDaysInput)}
+                              className="rounded border-input"
+                            />
+                            Delete transcripts older than
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            inputMode="numeric"
+                            aria-label="Days to keep transcripts"
+                            value={transcriptDaysInput}
+                            onChange={(e) => setTranscriptDaysInput(e.target.value)}
+                            onBlur={() => { if (transcriptDays !== null && transcriptDaysInput !== String(transcriptDays)) applyTranscriptSetting(true, transcriptDaysInput); }}
+                            onKeyDown={(e) => { if (e.key === "Enter" && transcriptDays !== null) applyTranscriptSetting(true, transcriptDaysInput); }}
+                            className="w-20 px-2 py-1 bg-secondary/50 border border-input rounded-md text-sm"
+                          />
+                          <span>days</span>
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-2">Off unless you turn it on. When on, it runs each time the app starts and when you change the number.</p>
+                        {transcriptStatus && (
+                          <p role="status" className={`text-xs mt-2 ${transcriptStatus.type === 'error' ? 'text-red-600 dark:text-red-400' : 'text-green-700 dark:text-green-400'}`}>
+                            {transcriptStatus.text}
+                          </p>
+                        )}
                       </div>
                       <div className="pt-4 border-t border-border">
                         <h4 className="font-medium text-sm">Application Logs</h4>

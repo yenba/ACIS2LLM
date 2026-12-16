@@ -3,6 +3,8 @@ import {
   applyGeneratedTitle,
   bumpTitleRevision,
   deriveFallbackTitle,
+  formatBytes,
+  parseTranscriptDays,
   extractImageReferences,
   extractMarkdownImageReferences,
   loadStoredConversations,
@@ -222,5 +224,27 @@ describe("generated title revisions", () => {
 
     const result = applyGeneratedTitle(renamed, "c1", "Generated Title", revision, revisions);
     expect(result[0].title).toBe("My Custom Name");
+  });
+});
+
+describe("transcript settings", () => {
+  test("parseTranscriptDays accepts whole days from 1 up", () => {
+    expect(parseTranscriptDays("30")).toBe(30);
+    expect(parseTranscriptDays(" 7 ")).toBe(7);
+    expect(parseTranscriptDays("1")).toBe(1);
+    expect(parseTranscriptDays("4294967295")).toBe(4294967295);
+  });
+
+  test("parseTranscriptDays rejects everything else", () => {
+    for (const bad of [null, undefined, "", "0", "-1", "1.5", "abc", "30d", "4294967296"]) {
+      expect(parseTranscriptDays(bad)).toBeNull();
+    }
+  });
+
+  test("formatBytes", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(812)).toBe("812 B");
+    expect(formatBytes(4.7 * 1024 * 1024)).toBe("4.7 MB");
+    expect(formatBytes(NaN)).toBe("0 B");
   });
 });

@@ -4,6 +4,7 @@ mod process;
 #[cfg(test)]
 mod process_tests;
 mod title;
+mod transcripts;
 #[cfg(test)]
 mod title_tests;
 mod workspace_images;
@@ -614,6 +615,8 @@ pub fn run() {
             open_log_folder,
             get_agent_notes,
             clear_agent_notes,
+            transcripts::get_transcript_summary,
+            transcripts::prune_transcripts,
             keys::set_api_key,
             keys::delete_api_key,
             keys::get_api_key_status,
