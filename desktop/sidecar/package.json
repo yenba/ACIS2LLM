@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
-    "typebox": "^1.4.9"
+    "typebox": "^1.4.10"
   },
   "devDependencies": {
     "bun-types": "1.4.5"
